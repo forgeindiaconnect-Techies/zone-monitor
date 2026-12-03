@@ -428,6 +428,103 @@ router.post('/mock-payment', async (req, res) => {
   }
 });
 
+// POST /change-password - Update authenticated user's password
+router.post('/change-password', async (req, res) => {
+  try {
+    const authHeader = req.headers.authorization || '';
+    const token = authHeader.startsWith('Bearer ') ? authHeader.slice(7).trim() : '';
+
+    if (!token) {
+      return res.status(401).json({ message: 'Authentication required. Please log in again.' });
+    }
+
+    let decoded;
+    try {
+      decoded = jwt.verify(token, process.env.JWT_SECRET || 'fallback_secret_key_123');
+    } catch (err) {
+      return res.status(401).json({ message: 'Session expired. Please log in again.' });
+    }
+
+    const mongoose = require('mongoose');
+    if (!decoded?.userId || !mongoose.isValidObjectId(decoded.userId)) {
+      return res.status(401).json({ message: 'Invalid authentication token.' });
+    }
+
+    const { currentPassword, newPassword, confirmPassword } = req.body || {};
+
+    if (!currentPassword || !newPassword || !confirmPassword) {
+      return res.status(400).json({
+        message: 'Current password, new password, and confirm new password are required.'
+      });
+    }
+
+    if (typeof newPassword !== 'string' || newPassword.length < 4) {
+      return res.status(400).json({
+        message: 'New password must be at least 4 characters long.'
+      });
+    }
+
+    if (newPassword !== confirmPassword) {
+      return res.status(400).json({
+        message: 'New password and confirm new password do not match.'
+      });
+    }
+
+    if (newPassword === currentPassword) {
+      return res.status(400).json({
+        message: 'New password must be different from your current password.'
+      });
+    }
+
+    const user = await User.findById(decoded.userId);
+    if (!user) {
+      return res.status(404).json({ message: 'Authenticated user not found.' });
+    }
+
+    if (user.isActive === false || user.status === 'Inactive' || user.status === 'Blocked') {
+      return res.status(403).json({ message: 'Your account is not active.' });
+    }
+
+    let isCurrentMatch = false;
+    if (typeof user.password === 'string' && user.password.startsWith('$2')) {
+      isCurrentMatch = await bcrypt.compare(currentPassword, user.password);
+    } else if (typeof user.password === 'string') {
+      isCurrentMatch = await bcrypt.compare(currentPassword, user.password).catch(() => false);
+      if (!isCurrentMatch && user.password === currentPassword) {
+        isCurrentMatch = true;
+      }
+    }
+
+    if (!isCurrentMatch) {
+      return res.status(400).json({ message: 'Current password is incorrect.' });
+    }
+
+    const salt = await bcrypt.genSalt(10);
+    const hashedPassword = await bcrypt.hash(newPassword, salt);
+
+    user.password = hashedPassword;
+    user.plainPassword = undefined;
+    await user.save();
+
+    await logAction(req, 'Password Changed', 'Authentication', {
+      companyId: user.companyId,
+      userId: user._id,
+      userName: user.name,
+      role: user.role,
+      description: `User ${user.email} updated their password`,
+      status: 'Success'
+    });
+
+    return res.json({
+      success: true,
+      message: 'Password updated successfully.'
+    });
+  } catch (err) {
+    console.error('Change password error:', err);
+    return res.status(500).json({ message: 'Server error while updating password.' });
+  }
+});
+
 module.exports = router;
 
 // POST /refresh - Refresh Access Token

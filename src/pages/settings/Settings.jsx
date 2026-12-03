@@ -1,6 +1,6 @@
 import React, { useState } from 'react';
 import { useAuth } from '../../context/AuthContext';
-import { User, Lock, Bell, Shield, Save, Check } from 'lucide-react';
+import { User, Lock, Bell, Shield, Save, Check, Eye, EyeOff, AlertCircle } from 'lucide-react';
 
 const Settings = () => {
   const { user } = useAuth();
@@ -9,6 +9,40 @@ const Settings = () => {
   const [showSuccess, setShowSuccess] = useState(false);
   const [permissions, setPermissions] = useState([]);
   const [isLoadingPermissions, setIsLoadingPermissions] = useState(false);
+  const [showPasswords, setShowPasswords] = useState({
+    current: false,
+    new: false,
+    confirm: false
+  });
+  const [passwordForm, setPasswordForm] = useState({
+    current: '',
+    new: '',
+    confirm: ''
+  });
+  const [securityError, setSecurityError] = useState('');
+  const [securitySuccess, setSecuritySuccess] = useState('');
+
+  const togglePasswordVisibility = (field) => {
+    setShowPasswords((prev) => ({
+      ...prev,
+      [field]: !prev[field]
+    }));
+  };
+
+  const handlePasswordFieldChange = (fieldKey, value) => {
+    setPasswordForm((prev) => ({
+      ...prev,
+      [fieldKey]: value
+    }));
+    if (securityError) setSecurityError('');
+    if (securitySuccess) setSecuritySuccess('');
+  };
+
+  const passwordFields = [
+    { key: 'current', id: 'current-password', label: 'Current Password', autoComplete: 'current-password' },
+    { key: 'new', id: 'new-password', label: 'New Password', autoComplete: 'new-password' },
+    { key: 'confirm', id: 'confirm-new-password', label: 'Confirm New Password', autoComplete: 'new-password' }
+  ];
   
   React.useEffect(() => {
     if (activeTab === 'approvals') {
@@ -114,6 +148,80 @@ const Settings = () => {
         console.error(err);
         alert('✕ Failed to update approval permissions');
       }
+    } else if (activeTab === 'security') {
+      setSecurityError('');
+      setSecuritySuccess('');
+      setShowSuccess(false);
+
+      const {
+        current: currentPassword,
+        new: newPassword,
+        confirm: confirmPassword
+      } = passwordForm;
+
+      if (!currentPassword || !newPassword || !confirmPassword) {
+        setSecurityError('All three password fields are required.');
+        setIsSaving(false);
+        return;
+      }
+
+      if (newPassword.length < 4) {
+        setSecurityError('New password must be at least 4 characters long.');
+        setIsSaving(false);
+        return;
+      }
+
+      if (newPassword !== confirmPassword) {
+        setSecurityError('New password and Confirm New Password do not match.');
+        setIsSaving(false);
+        return;
+      }
+
+      if (newPassword === currentPassword) {
+        setSecurityError('New password must be different from your current password.');
+        setIsSaving(false);
+        return;
+      }
+
+      try {
+        const rawBase = import.meta.env.VITE_API_URL || (window.location.hostname === 'localhost' ? 'http://localhost:5000' : 'https://zone-monitor.onrender.com');
+        const API_URL = rawBase.replace(/\/api\/?$/, '');
+        const token = localStorage.getItem('token') || user?.token;
+
+        const response = await fetch(`${API_URL}/api/auth/change-password`, {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            ...(token ? { Authorization: `Bearer ${token}` } : {})
+          },
+          body: JSON.stringify({
+            currentPassword,
+            newPassword,
+            confirmPassword
+          })
+        });
+
+        const data = await response.json().catch(() => ({}));
+
+        if (!response.ok) {
+          setSecurityError(data.message || 'Failed to update password. Please try again.');
+          return;
+        }
+
+        setPasswordForm({ current: '', new: '', confirm: '' });
+        setShowPasswords({ current: false, new: false, confirm: false });
+        setSecuritySuccess(data.message || 'Password updated successfully.');
+        setShowSuccess(true);
+        setTimeout(() => {
+          setShowSuccess(false);
+        }, 4000);
+      } catch (err) {
+        console.error('Password update error:', err);
+        setSecurityError('Network error while updating password. Please try again.');
+      } finally {
+        setIsSaving(false);
+      }
+      return;
     } else {
       // Fake save for other tabs
       setTimeout(() => {
@@ -213,18 +321,51 @@ const Settings = () => {
               <div className="space-y-6 flex-1 animate-in slide-in-from-right-4">
                 <h2 className="text-lg font-bold text-gray-900 border-b border-gray-100 pb-4">Change Password</h2>
                 <div className="max-w-md space-y-4">
-                  <div>
-                    <label className="block text-sm font-medium text-gray-700 mb-2">Current Password</label>
-                    <input type="password" placeholder="••••••••" className={inputClass} />
-                  </div>
-                  <div>
-                    <label className="block text-sm font-medium text-gray-700 mb-2">New Password</label>
-                    <input type="password" placeholder="••••••••" className={inputClass} />
-                  </div>
-                  <div>
-                    <label className="block text-sm font-medium text-gray-700 mb-2">Confirm New Password</label>
-                    <input type="password" placeholder="••••••••" className={inputClass} />
-                  </div>
+                  {securityError && (
+                    <div role="alert" className="flex items-start gap-2.5 p-3.5 rounded-lg border border-red-200 bg-red-50 text-red-700 text-sm font-medium">
+                      <AlertCircle size={18} className="shrink-0 mt-0.5" />
+                      <span>{securityError}</span>
+                    </div>
+                  )}
+
+                  {securitySuccess && (
+                    <div role="status" className="flex items-start gap-2.5 p-3.5 rounded-lg border border-green-200 bg-green-50 text-green-700 text-sm font-medium">
+                      <Check size={18} className="shrink-0 mt-0.5" />
+                      <span>{securitySuccess}</span>
+                    </div>
+                  )}
+
+                  {passwordFields.map((field) => {
+                    const isVisible = showPasswords[field.key];
+                    return (
+                      <div key={field.key}>
+                        <label htmlFor={field.id} className="block text-sm font-medium text-gray-700 mb-2">
+                          {field.label} <span className="text-red-500">*</span>
+                        </label>
+                        <div className="relative">
+                          <input
+                            id={field.id}
+                            type={isVisible ? 'text' : 'password'}
+                            value={passwordForm[field.key]}
+                            onChange={(e) => handlePasswordFieldChange(field.key, e.target.value)}
+                            autoComplete={field.autoComplete}
+                            aria-required="true"
+                            placeholder="••••••••"
+                            className={`${inputClass} pr-11 [&::-ms-reveal]:hidden [&::-ms-clear]:hidden`}
+                          />
+                          <button
+                            type="button"
+                            onClick={() => togglePasswordVisibility(field.key)}
+                            aria-label={isVisible ? `Hide ${field.label}` : `Show ${field.label}`}
+                            aria-pressed={isVisible}
+                            className="absolute inset-y-0 right-0 flex items-center pr-3.5 text-gray-400 hover:text-[var(--color-brand-indigo)] focus:outline-none focus-visible:text-[var(--color-brand-indigo)] transition-colors cursor-pointer"
+                          >
+                            {isVisible ? <EyeOff size={18} /> : <Eye size={18} />}
+                          </button>
+                        </div>
+                      </div>
+                    );
+                  })}
                 </div>
               </div>
             )}

@@ -273,111 +273,112 @@ const SuperAdminDashboard = () => {
         <DashboardCard onClick={() => navigate('/settings')} title="Total Branches" value={totalBranches} icon={Building} colorClass="bg-purple-100 text-purple-600" />
       </div>
 
-      <div className="grid grid-cols-1 lg:grid-cols-3 gap-6 mt-8">
-        
-        {/* Live Feed Table */}
-        <div className="lg:col-span-2 bg-white rounded-xl shadow-md border border-gray-200 overflow-hidden flex flex-col">
-          <div className="p-6 border-b border-gray-200">
-            <h3 className="text-lg font-semibold text-gray-900 flex items-center gap-2">
-              <UserCheck className="text-[var(--color-brand-indigo)]" size={20} />
-              Recent Visitor Activity
-            </h3>
-          </div>
-          <div className="overflow-x-auto flex-1 pb-2">
-            <table className="w-full text-left border-collapse min-w-max">
-              <thead>
-                <tr className="bg-slate-50 text-gray-500 text-[11px] uppercase tracking-wider">
-                  <th className="px-6 py-4 font-medium">Visitor Name</th>
-                  <th className="px-6 py-4 font-medium">Host</th>
-                  <th className="px-6 py-4 font-medium">Branch</th>
-                  <th className="px-6 py-4 font-medium">Purpose</th>
-                  <th className="px-6 py-4 font-medium">Entry Time</th>
-                  <th className="px-6 py-4 font-medium">Exit Time</th>
-                  <th className="px-6 py-4 font-medium">Status</th>
-                </tr>
-              </thead>
-              <tbody className="divide-y divide-gray-100">
-                {[...visitors].reverse().slice(0, 50).map((visitor) => {
-                  const restricted = isRestricted(visitor.currentZone);
-                  return (
-                    <tr key={visitor.id} className={`transition-colors ${restricted ? 'bg-red-50 hover:bg-red-100' : 'hover:bg-slate-50/50'}`}>
-                      <td className="px-6 py-4 font-medium text-gray-900">{visitor.visitorName}</td>
-                      <td className="px-6 py-4 text-sm text-gray-600">{visitor.hostName}</td>
-                      <td className="px-6 py-4 text-sm text-gray-600">{visitor.branch}</td>
-                      <td className="px-6 py-4 text-sm text-gray-600">{visitor.purpose}</td>
-                      <td className="px-6 py-4">
-                        <div className="text-sm font-semibold text-gray-900">
-                          {visitor.checkInTime 
-                            ? formatDisplayTime(visitor.checkInTime)
-                            : (visitor.entryTime && visitor.entryTime !== '-' ? formatDisplayTime(visitor.entryTime) : 'Not Checked In')}
+      {/* Live Feed Table - Full Width */}
+      <div className="w-full bg-white rounded-xl shadow-md border border-gray-200 overflow-hidden flex flex-col mt-8">
+        <div className="px-5 py-4 sm:px-6 sm:py-5 border-b border-gray-200">
+          <h3 className="text-lg font-semibold text-gray-900 flex items-center gap-2">
+            <UserCheck className="text-[var(--color-brand-indigo)] shrink-0" size={20} />
+            Recent Visitor Activity
+          </h3>
+        </div>
+        <div className="w-full overflow-x-auto">
+          <table className="w-full min-w-[780px] text-left border-collapse">
+            <thead>
+              <tr className="bg-slate-50 border-b border-gray-200 text-gray-500 text-[11px] uppercase tracking-wider">
+                <th className="px-4 xl:px-5 py-3.5 font-semibold w-[16%]">Visitor Name</th>
+                <th className="px-4 xl:px-5 py-3.5 font-semibold w-[13%]">Host</th>
+                <th className="px-4 xl:px-5 py-3.5 font-semibold w-[19%]">Branch</th>
+                <th className="px-4 xl:px-5 py-3.5 font-semibold w-[15%]">Purpose</th>
+                <th className="px-4 xl:px-5 py-3.5 font-semibold w-[15%] whitespace-nowrap">Entry Time</th>
+                <th className="px-4 xl:px-5 py-3.5 font-semibold w-[11%] whitespace-nowrap">Exit Time</th>
+                <th className="px-4 xl:px-5 py-3.5 font-semibold w-[11%] whitespace-nowrap">Status</th>
+              </tr>
+            </thead>
+            <tbody className="divide-y divide-gray-100">
+              {[...visitors].reverse().slice(0, 50).map((visitor, index) => {
+                const restricted = isRestricted(visitor.currentZone);
+                return (
+                  <tr key={visitor._id || visitor.id || index} className={`transition-colors ${restricted ? 'bg-red-50 hover:bg-red-100' : 'hover:bg-slate-50/70'}`}>
+                    <td className="px-4 xl:px-5 py-3.5 font-medium text-sm text-gray-900 break-words">{visitor.visitorName}</td>
+                    <td className="px-4 xl:px-5 py-3.5 text-sm text-gray-600 break-words">{visitor.hostName}</td>
+                    <td className="px-4 xl:px-5 py-3.5 text-sm text-gray-600 break-words">{visitor.branch}</td>
+                    <td className="px-4 xl:px-5 py-3.5 text-sm text-gray-600 break-words">{visitor.purpose}</td>
+                    <td className="px-4 xl:px-5 py-3.5 whitespace-nowrap">
+                      <div className="text-sm font-semibold text-gray-900">
+                        {visitor.checkInTime 
+                          ? formatDisplayTime(visitor.checkInTime)
+                          : (visitor.entryTime && visitor.entryTime !== '-' ? formatDisplayTime(visitor.entryTime) : 'Not Checked In')}
+                      </div>
+                      <div className="text-xs text-gray-500 font-mono mt-0.5">
+                        {visitor.checkInTime 
+                          ? formatDisplayDate(visitor.checkInTime)
+                          : (visitor.visitDate ? formatDisplayDate(visitor.visitDate) : '-')}
+                      </div>
+                    </td>
+                    <td className="px-4 xl:px-5 py-3.5 whitespace-nowrap">
+                      <div className="text-sm font-semibold text-gray-800 font-mono">
+                        {visitor.checkOutTime 
+                          ? formatDisplayTime(visitor.checkOutTime)
+                          : (visitor.exitTime && visitor.exitTime !== '-' ? formatDisplayTime(visitor.exitTime) : '-')}
+                      </div>
+                      {visitor.checkOutTime && (
+                        <div className="text-xs text-gray-500 font-mono mt-0.5">
+                          {formatDisplayDate(visitor.checkOutTime)}
                         </div>
-                        <div className="text-xs text-gray-500 font-mono">
-                          {visitor.checkInTime 
-                            ? formatDisplayDate(visitor.checkInTime)
-                            : (visitor.visitDate ? formatDisplayDate(visitor.visitDate) : '-')}
-                        </div>
-                      </td>
-                      <td className="px-6 py-4">
-                        <div className="text-sm font-semibold text-gray-800 font-mono">
-                          {visitor.checkOutTime 
-                            ? formatDisplayTime(visitor.checkOutTime)
-                            : (visitor.exitTime && visitor.exitTime !== '-' ? formatDisplayTime(visitor.exitTime) : '-')}
-                        </div>
-                        {visitor.checkOutTime && (
-                          <div className="text-xs text-gray-500 font-mono">
-                            {formatDisplayDate(visitor.checkOutTime)}
-                          </div>
-                        )}
-                      </td>
+                      )}
+                    </td>
 
-                      <td className="px-6 py-4">
-                        <span className={`px-3 py-1 rounded-full text-xs font-semibold ${
-                          visitor.status === 'Approved' ? 'bg-blue-100 text-blue-700' :
-                          visitor.status?.toUpperCase() === 'PENDING' ? 'bg-orange-100 text-orange-700' :
-                          visitor.status === 'Rejected' ? 'bg-red-100 text-red-700' :
-                          visitor.status === 'Inside' ? 'bg-yellow-100 text-yellow-700' :
-                          visitor.status === 'Exited' ? 'bg-green-100 text-green-700' :
-                          'bg-gray-100 text-gray-700'
-                        }`}>
-                          {visitor.status === 'Inside' ? '🟡 In Progress' : 
-                           visitor.status === 'Exited' ? '🟢 Completed' : 
-                           visitor.status}
-                        </span>
-                      </td>
-                    </tr>
-                  );
-                })}
-                {[...visitors].length === 0 && (
-                  <tr>
-                    <td colSpan="4" className="px-6 py-12 text-center text-gray-500">
-                      No recent visitors found.
+                    <td className="px-4 xl:px-5 py-3.5 whitespace-nowrap">
+                      <span className={`inline-flex items-center px-3 py-1 rounded-full text-xs font-semibold whitespace-nowrap ${
+                        visitor.status === 'Approved' ? 'bg-blue-100 text-blue-700' :
+                        visitor.status?.toUpperCase() === 'PENDING' ? 'bg-orange-100 text-orange-700' :
+                        visitor.status === 'Rejected' ? 'bg-red-100 text-red-700' :
+                        visitor.status === 'Inside' ? 'bg-yellow-100 text-yellow-700' :
+                        visitor.status === 'Exited' ? 'bg-green-100 text-green-700' :
+                        'bg-gray-100 text-gray-700'
+                      }`}>
+                        {visitor.status === 'Inside' ? '🟡 In Progress' : 
+                         visitor.status === 'Exited' ? '🟢 Completed' : 
+                         visitor.status}
+                      </span>
                     </td>
                   </tr>
-                )}
-              </tbody>
-            </table>
+                );
+              })}
+              {[...visitors].length === 0 && (
+                <tr>
+                  <td colSpan={7} className="px-6 py-12 text-center text-gray-500">
+                    No recent visitors found.
+                  </td>
+                </tr>
+              )}
+            </tbody>
+          </table>
+        </div>
+      </div>
+
+      {/* Alerts & Actions */}
+      <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-6 mt-8 items-start">
+        {/* Quick Actions */}
+        <div className="bg-white rounded-xl shadow-md border border-gray-200 p-6">
+          <h3 className="text-[11px] font-bold text-gray-500 mb-4 uppercase tracking-wider">Quick Actions</h3>
+          <div className="space-y-3">
+            <button onClick={() => navigate('/visitors')} className="w-full text-left px-4 py-3 bg-indigo-50 hover:bg-indigo-100 text-[var(--color-brand-indigo)] rounded-lg font-medium transition-colors shadow-sm">
+              View Pre-registered Visitors
+            </button>
+            <button onClick={() => navigate('/tracking')} className="w-full text-left px-4 py-3 bg-slate-50 hover:bg-slate-100 text-gray-700 rounded-lg font-medium transition-colors shadow-sm">
+              View Access Logs
+            </button>
+            <button onClick={() => navigate('/blacklist')} className="w-full text-left px-4 py-3 bg-slate-50 hover:bg-slate-100 text-gray-700 rounded-lg font-medium transition-colors shadow-sm">
+              Manage Blacklist
+            </button>
           </div>
         </div>
-
-        {/* Alerts & Actions */}
-        <div className="space-y-6 flex flex-col">
-          {/* Quick Actions */}
-          <div className="bg-white rounded-xl shadow-md border border-gray-200 p-6">
-            <h3 className="text-[11px] font-bold text-gray-500 mb-4 uppercase tracking-wider">Quick Actions</h3>
-            <div className="space-y-3">
-              <button onClick={() => navigate('/visitors')} className="w-full text-left px-4 py-3 bg-indigo-50 hover:bg-indigo-100 text-[var(--color-brand-indigo)] rounded-lg font-medium transition-colors shadow-sm">
-                View Pre-registered Visitors
-              </button>
-              <button onClick={() => navigate('/tracking')} className="w-full text-left px-4 py-3 bg-slate-50 hover:bg-slate-100 text-gray-700 rounded-lg font-medium transition-colors shadow-sm">
-                View Access Logs
-              </button>
-              <button onClick={() => navigate('/blacklist')} className="w-full text-left px-4 py-3 bg-slate-50 hover:bg-slate-100 text-gray-700 rounded-lg font-medium transition-colors shadow-sm">
-                Manage Blacklist
-              </button>
-            </div>
-          </div>
-          
+        
+        <div className="[&>div]:mt-0">
           <TodaysVisitorsCard />
+        </div>
+        <div className="[&>div]:mt-0">
           <VisitorStatusSummaryCard />
         </div>
       </div>
