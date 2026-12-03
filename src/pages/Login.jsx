@@ -126,7 +126,7 @@ const Login = () => {
             </p>
           </div>
         ) : (
-          <form onSubmit={handleSubmit} className="space-y-4">
+          <form onSubmit={handleSubmit} autoComplete="off" className="space-y-4">
 
             {mode === 'register' && (
               <>
@@ -205,6 +205,8 @@ const Login = () => {
                 </div>
                 <input
                   type="email"
+                  name="login-email"
+                  autoComplete="off"
                   value={email}
                   onChange={(e) => setEmail(e.target.value)}
                   className={inputClassName}
@@ -222,6 +224,8 @@ const Login = () => {
                 </div>
                 <input
                   type={showPassword ? "text" : "password"}
+                  name="login-password"
+                  autoComplete="new-password"
                   value={password}
                   onChange={(e) => setPassword(e.target.value)}
                   className={passwordInputClassName}

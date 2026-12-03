@@ -75,8 +75,8 @@ const MainLayout = () => {
         {/* The Modals wrapper that handles the expiration locking layer */}
         <SubscriptionModals />
         
-        <main className={`flex-1 p-4 md:p-6 ${!trialText ? 'mt-16' : ''} overflow-y-auto min-w-0 overflow-x-hidden print:block print:p-0 print:m-0 print:overflow-visible print:h-auto`}>
-          <Outlet />
+        <main className={`flex-1 p-4 md:p-6 ${!trialText ? 'mt-16' : ''} overflow-y-auto min-w-0 overflow-x-hidden transition-all duration-300 ease-in-out print:block print:p-0 print:m-0 print:overflow-visible print:h-auto`}>
+          <Outlet context={{ isSidebarOpen }} />
         </main>
       </div>
     </div>

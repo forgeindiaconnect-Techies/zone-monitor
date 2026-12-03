@@ -4,9 +4,16 @@ import { useAuth } from '../../context/AuthContext';
 import { CheckCircle2, XCircle, Clock, Search, Filter, Eye, ShieldCheck, Check, X } from 'lucide-react';
 import HostVisitorDetailsModal from '../../components/approvals/HostVisitorDetailsModal';
 import { formatDisplayDate, formatDisplayTime } from '../../utils/dateUtils';
+import { isPendingApproval } from '../../utils/approvalUtils';
 
 const ApprovalList = () => {
-  const { allVisitors, approveVisitor, rejectVisitor } = useVisitors();
+  const { allVisitors, approveVisitor, rejectVisitor, refreshVisitors } = useVisitors();
+
+  React.useEffect(() => {
+    if (typeof refreshVisitors === 'function') {
+      refreshVisitors();
+    }
+  }, []);
   const { user, hasApprovalPermission } = useAuth();
   const [searchTerm, setSearchTerm] = useState('');
   const [tabFilter, setTabFilter] = useState('Pending'); // 'Pending' | 'Approved' | 'Rejected' | 'All'
@@ -46,7 +53,7 @@ const ApprovalList = () => {
 
     const todayStr = new Date().toISOString().split('T')[0];
     const matchesTab = tabFilter === 'All' ? true :
-                       tabFilter === 'Pending' ? (v.status === 'Pending Approval' || v.status === 'Pending') :
+                       tabFilter === 'Pending' ? isPendingApproval(v) :
                        tabFilter === 'MyVisitors' ? (user?.name && v.hostName?.toLowerCase().includes(user.name.toLowerCase())) :
                        tabFilter === 'Today' ? (v.visitDate === todayStr || new Date(v.visitDate).toDateString() === new Date().toDateString()) :
                        tabFilter === 'Approved' ? (v.status === 'Approved') :

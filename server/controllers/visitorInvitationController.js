@@ -66,9 +66,9 @@ const createInvitation = async (req, res) => {
 
     // 6. Create visitor invitation URL
     const frontendUrl =
-      process.env.FRONTEND_URL || "http://localhost:5173";
+      String(process.env.FRONTEND_URL || 'https://zone-monitor.vercel.app').trim().replace(/\/+$/, '');
     const backendUrl =
-      process.env.BACKEND_URL || "http://localhost:5000";
+      String(process.env.BACKEND_URL || 'https://zone-monitor-jcym.onrender.com').trim().replace(/\/+$/, '');
 
     const invitationUrl =
       `${frontendUrl}/visitor-invitation/${rawToken}`;
@@ -79,7 +79,7 @@ const createInvitation = async (req, res) => {
     const qrCode = await QRCode.toDataURL(invitationUrl);
 
     // 7.5 Send Email
-    await sendVisitorInvitationEmail({
+    const emailSent = await sendVisitorInvitationEmail({
       visitorName,
       email,
       companyName,
@@ -95,7 +95,10 @@ const createInvitation = async (req, res) => {
     // 8. Send response
     return res.status(201).json({
       success: true,
-      message: "Invitation created successfully",
+      emailSent: Boolean(emailSent),
+      message: emailSent
+        ? "Invitation created and email accepted for delivery"
+        : "Invitation created, but email delivery failed",
 
       invitation: {
         id: invitation._id,

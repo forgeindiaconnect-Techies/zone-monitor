@@ -1,134 +1,335 @@
 const nodemailer = require('nodemailer');
-const { BrevoClient } = require("@getbrevo/brevo");
 
-const SMTP_HOST = process.env.SMTP_HOST || 'smtp.gmail.com';
-const SMTP_PORT = parseInt(process.env.SMTP_PORT || '587', 10);
-const SMTP_USER = process.env.SMTP_USER || 'forgeindiaconnectfic@gmail.com';
-const SMTP_PASS = process.env.SMTP_PASS || 'nuyy dzpp ysfp tcdl';
+const normalizeEnvValue = (value, fallback = '') => {
+  if (value === undefined || value === null) return fallback;
+  return String(value).replace(/^['"]|['"]$/g, '').trim() || fallback;
+};
 
-// High-performance pooled transporter with fast connection timeout
-const transporter = nodemailer.createTransport({
-  pool: true,
-  maxConnections: 5,
-  maxMessages: 100,
-  host: SMTP_HOST,
-  port: SMTP_PORT,
-  secure: SMTP_PORT === 465,
-  auth: {
-    user: SMTP_USER,
-    pass: SMTP_PASS
-  },
-  tls: {
-    rejectUnauthorized: false
-  },
-  connectionTimeout: 4000,
-  greetingTimeout: 4000,
-  socketTimeout: 8000
-});
+const toPlainText = (htmlBody = '') =>
+  String(htmlBody)
+    .replace(/<style[\s\S]*?<\/style>/gi, ' ')
+    .replace(/<[^>]+>/g, ' ')
+    .replace(/&nbsp;/gi, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
 
-// Singleton Brevo client for instant API calls without re-initialization overhead
-let brevoClient = null;
-if (process.env.BREVO_API_KEY) {
-  try {
-    brevoClient = new BrevoClient({ apiKey: process.env.BREVO_API_KEY });
-  } catch (initErr) {
-    console.warn("⚠️ Failed to initialize BrevoClient singleton:", initErr.message);
+const getEmailConfig = () => {
+  const senderEmail = normalizeEnvValue(
+    process.env.BREVO_SENDER_EMAIL || process.env.SMTP_USER,
+    'forgeindiaconnectfic@gmail.com'
+  );
+  const senderName = normalizeEnvValue(process.env.BREVO_SENDER_NAME, 'ForgeIndiaConnect');
+  const brevoApiKey = normalizeEnvValue(process.env.BREVO_API_KEY, '');
+  const smtpHost = normalizeEnvValue(process.env.SMTP_HOST, 'smtp.gmail.com');
+  const smtpPort = parseInt(normalizeEnvValue(process.env.SMTP_PORT, '465'), 10) || 465;
+  const smtpUser = normalizeEnvValue(process.env.SMTP_USER, 'forgeindiaconnectfic@gmail.com');
+  const smtpPass = normalizeEnvValue(process.env.SMTP_PASS, '').replace(/\s+/g, '');
+
+  return {
+    senderEmail,
+    senderName,
+    brevoApiKey,
+    smtpHost,
+    smtpPort,
+    smtpUser,
+    smtpPass,
+  };
+};
+
+const trySendViaBrevo = async ({ to, subject, htmlBody, textBody, config }) => {
+  if (!config.brevoApiKey) {
+    return { sent: false, skipped: true, error: 'BREVO_API_KEY is not configured.' };
   }
-}
 
-const sendEmail = async (to, subject, htmlBody) => {
-  const senderEmail = process.env.BREVO_SENDER_EMAIL || process.env.SMTP_USER || 'forgeindiaconnectfic@gmail.com';
-  const senderName = process.env.BREVO_SENDER_NAME || 'ForgeIndiaConnect';
-  const brevoApiKey = process.env.BREVO_API_KEY;
+  const controller = new AbortController();
+  const timeoutId = setTimeout(() => controller.abort(), 10000);
 
-  // 1. Primary Attempt: Direct Brevo REST API (Fast & Reliable, no SDK dependency issues)
-  if (brevoApiKey) {
-    try {
-      const response = await fetch('https://api.brevo.com/v3/smtp/email', {
-        method: 'POST',
-        headers: {
-          'accept': 'application/json',
-          'content-type': 'application/json',
-          'api-key': brevoApiKey
-        },
-        body: JSON.stringify({
-          sender: { name: senderName, email: senderEmail },
-          to: [{ email: to }],
-          subject: subject,
-          htmlContent: htmlBody,
-          replyTo: { name: senderName, email: senderEmail }
-        })
-      });
+  try {
+    const response = await fetch('https://api.brevo.com/v3/smtp/email', {
+      method: 'POST',
+      signal: controller.signal,
+      headers: {
+        accept: 'application/json',
+        'content-type': 'application/json',
+        'api-key': config.brevoApiKey,
+      },
+      body: JSON.stringify({
+        sender: { name: config.senderName, email: config.senderEmail },
+        to: [{ email: to }],
+        subject,
+        htmlContent: htmlBody,
+        textContent: textBody,
+        replyTo: { name: config.senderName, email: config.senderEmail },
+      }),
+    });
 
-      const resData = await response.json().catch(() => ({}));
-      if (response.ok) {
-        console.log(`⚡ Instant Brevo API email dispatched to ${to} (${subject}). MessageId: ${resData.messageId || 'OK'}`);
-        return true;
-      } else {
-        console.warn(`⚠️ Brevo API response notice (${response.status}):`, resData);
-      }
-    } catch (brevoErr) {
-      console.warn(`⚠️ Brevo API delivery notice (${brevoErr.message}). Falling back to Gmail SMTP...`);
+    const resData = await response.json().catch(() => ({}));
+    if (response.ok) {
+      console.log(
+        `⚡ Brevo API accepted email to ${to} (${subject}). MessageId: ${resData.messageId || 'OK'}`
+      );
+      return {
+        sent: true,
+        provider: 'brevo',
+        messageId: resData.messageId || null,
+      };
     }
-  }
 
-  // 2. Fallback Attempt: Nodemailer SMTP with dynamic env variables
-  try {
-    const smtpHost = process.env.SMTP_HOST || 'smtp.gmail.com';
-    const smtpPort = parseInt(process.env.SMTP_PORT || '465', 10);
-    const smtpUser = (process.env.SMTP_USER || 'forgeindiaconnectfic@gmail.com').trim();
-    const rawPass = process.env.SMTP_PASS || 'nuyy dzpp ysfp tcdl';
-    const smtpPass = String(rawPass).replace(/\s+/g, '').trim();
-
-    const dynamicTransporter = nodemailer.createTransport({
-      host: smtpHost,
-      port: smtpPort,
-      secure: smtpPort === 465,
-      auth: {
-        user: smtpUser,
-        pass: smtpPass
-      },
-      tls: {
-        rejectUnauthorized: false
-      },
-      connectionTimeout: 8000
-    });
-
-    const info = await dynamicTransporter.sendMail({
-      from: `"${senderName}" <${senderEmail}>`,
-      to: to,
-      replyTo: `"${senderName}" <${senderEmail}>`,
-      subject: subject,
-      html: htmlBody
-    });
-    console.log(`📧 Gmail SMTP email sent to ${to}. MessageId: ${info.messageId}`);
-    return true;
-  } catch (gmailErr) {
-    console.warn(`⚠️ Gmail SMTP failed (${gmailErr.message}). Logging email to console:`);
-    console.log('\n' + '='.repeat(60));
-    console.log('📧 EMAIL DISPATCH LOG');
-    console.log('='.repeat(60));
-    console.log(`To:      ${to}`);
-    console.log(`Subject: ${subject}`);
-    console.log('-'.repeat(60));
-    console.log(htmlBody.replace(/<[^>]*>?/gm, ''));
-    console.log('='.repeat(60) + '\n');
-    return false;
+    const reason = resData?.message || resData?.code || `HTTP ${response.status}`;
+    console.warn(`⚠️ Brevo API rejected email (${response.status}):`, resData);
+    const ipHint =
+      response.status === 401 && /ip/i.test(String(reason))
+        ? ' Authorize the backend server outbound IP in Brevo (Security -> Authorized IPs), or disable IP restriction if using dynamic IPs.'
+        : '';
+    return {
+      sent: false,
+      provider: 'brevo',
+      status: response.status,
+      error: `Brevo (${response.status}): ${reason}.${ipHint}`.trim(),
+    };
+  } catch (brevoErr) {
+    const reason = brevoErr?.name === 'AbortError' ? 'Request timed out' : brevoErr.message;
+    console.warn(`⚠️ Brevo API delivery error (${reason}). Falling back to SMTP...`);
+    return {
+      sent: false,
+      provider: 'brevo',
+      error: `Brevo network error: ${reason}`,
+    };
+  } finally {
+    clearTimeout(timeoutId);
   }
 };
 
-const sendPreBookingInvitation = async ({ visitorName, email, registrationLink, expiryDate, companyName }) => {
+const trySendViaSmtpPort = async ({ to, subject, htmlBody, textBody, config, port }) => {
+  const transporter = nodemailer.createTransport({
+    host: config.smtpHost,
+    port,
+    secure: port === 465,
+    auth: {
+      user: config.smtpUser,
+      pass: config.smtpPass,
+    },
+    tls: {
+      rejectUnauthorized: false,
+    },
+    connectionTimeout: 8000,
+    greetingTimeout: 8000,
+    socketTimeout: 10000,
+  });
+
+  const info = await transporter.sendMail({
+    from: `"${config.senderName}" <${config.smtpUser}>`,
+    to,
+    replyTo: `"${config.senderName}" <${config.senderEmail}>`,
+    subject,
+    text: textBody,
+    html: htmlBody,
+  });
+
+  return info;
+};
+
+const sendEmailWithDetails = async (to, subject, htmlBody) => {
+  const recipient = String(to || '').trim();
+  if (!recipient || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(recipient)) {
+    return {
+      sent: false,
+      provider: null,
+      error: 'Invalid or missing recipient email address.',
+      details: [],
+    };
+  }
+
+  const config = getEmailConfig();
+  const textBody = toPlainText(htmlBody);
+  const errors = [];
+
+  // 1. Primary Attempt: Direct Brevo REST API
+  const brevoResult = await trySendViaBrevo({
+    to: recipient,
+    subject,
+    htmlBody,
+    textBody,
+    config,
+  });
+  if (brevoResult.sent) {
+    return brevoResult;
+  }
+  if (!brevoResult.skipped && brevoResult.error) {
+    errors.push(brevoResult.error);
+  }
+
+  // 2. Fallback Attempt: Nodemailer SMTP (configured port, plus 587 STARTTLS fallback if 465 is blocked)
+  if (config.smtpUser && config.smtpPass) {
+    const candidatePorts =
+      config.smtpHost.includes('gmail.com') && config.smtpPort !== 587
+        ? [config.smtpPort, 587]
+        : [config.smtpPort];
+
+    for (const port of candidatePorts) {
+      try {
+        const info = await trySendViaSmtpPort({
+          to: recipient,
+          subject,
+          htmlBody,
+          textBody,
+          config,
+          port,
+        });
+        console.log(`📧 SMTP (${config.smtpHost}:${port}) accepted email to ${recipient}. MessageId: ${info.messageId}`);
+        return {
+          sent: true,
+          provider: `smtp:${port}`,
+          messageId: info.messageId || null,
+        };
+      } catch (smtpErr) {
+        const msg = smtpErr?.response || smtpErr?.message || 'SMTP error';
+        errors.push(`SMTP(${config.smtpHost}:${port}): ${msg}`);
+        console.warn(`⚠️ SMTP(${config.smtpHost}:${port}) failed: ${msg}`);
+      }
+    }
+  } else {
+    errors.push('SMTP credentials are not configured.');
+  }
+
+  console.error(`❌ Email delivery failed for ${recipient}:`, errors.join(' | '));
+  return {
+    sent: false,
+    provider: null,
+    error: errors.join(' | ') || 'All email delivery providers failed.',
+    details: errors,
+  };
+};
+
+const sendEmail = async (to, subject, htmlBody) => {
+  const result = await sendEmailWithDetails(to, subject, htmlBody);
+  return Boolean(result.sent);
+};
+
+const checkEmailServiceHealth = async () => {
+  const config = getEmailConfig();
+  const senderDomain = config.senderEmail.includes('@') ? config.senderEmail.split('@')[1].toLowerCase() : '';
+  const isFreeWebmailSender = ['gmail.com', 'yahoo.com', 'outlook.com', 'hotmail.com'].includes(senderDomain);
+
+  const report = {
+    senderEmail: config.senderEmail,
+    senderName: config.senderName,
+    isFreeWebmailSender,
+    outboundIp: null,
+    brevoConfigured: Boolean(config.brevoApiKey),
+    brevoAccountValid: null,
+    brevoSenderVerified: null,
+    brevoError: null,
+    smtpConfigured: Boolean(config.smtpUser && config.smtpPass),
+    smtpHost: config.smtpHost,
+    smtpPort: config.smtpPort,
+    smtpVerified: null,
+    smtpError: null,
+    warnings: [],
+  };
+
+  try {
+    const ipCtrl = new AbortController();
+    const ipTimer = setTimeout(() => ipCtrl.abort(), 3000);
+    const ipRes = await fetch('https://api.ipify.org?format=json', { signal: ipCtrl.signal });
+    clearTimeout(ipTimer);
+    if (ipRes.ok) {
+      const ipJson = await ipRes.json().catch(() => ({}));
+      report.outboundIp = ipJson.ip || null;
+    }
+  } catch (e) {}
+
+  if (isFreeWebmailSender) {
+    report.warnings.push(
+      `Sender address uses a public domain (${senderDomain}). Third-party API relays like Brevo cannot pass ${senderDomain} DMARC/SPF alignment; verify a custom domain with SPF/DKIM/DMARC or ensure direct Gmail SMTP succeeds.`
+    );
+  }
+
+  if (config.brevoApiKey) {
+    try {
+      const [acctRes, sendersRes] = await Promise.all([
+        fetch('https://api.brevo.com/v3/account', {
+          headers: { accept: 'application/json', 'api-key': config.brevoApiKey },
+        }),
+        fetch('https://api.brevo.com/v3/senders', {
+          headers: { accept: 'application/json', 'api-key': config.brevoApiKey },
+        }),
+      ]);
+
+      if (acctRes.ok) {
+        report.brevoAccountValid = true;
+      } else {
+        const acctErr = await acctRes.json().catch(() => ({}));
+        report.brevoAccountValid = false;
+        report.brevoError = `Brevo (${acctRes.status}): ${acctErr?.message || acctErr?.code || 'Unauthorized'}`;
+      }
+
+      if (sendersRes.ok) {
+        const sendersData = await sendersRes.json().catch(() => ({}));
+        const senders = Array.isArray(sendersData.senders) ? sendersData.senders : [];
+        const match = senders.find(
+          (s) => String(s.email || '').toLowerCase() === config.senderEmail.toLowerCase()
+        );
+        report.brevoSenderVerified = Boolean(match && match.active !== false);
+        if (!match) {
+          report.warnings.push(`Sender ${config.senderEmail} was not found in Brevo verified senders.`);
+        }
+      }
+    } catch (err) {
+      report.brevoAccountValid = false;
+      report.brevoError = err.message;
+    }
+  }
+
+  if (config.smtpUser && config.smtpPass) {
+    try {
+      const transporter = nodemailer.createTransport({
+        host: config.smtpHost,
+        port: config.smtpPort,
+        secure: config.smtpPort === 465,
+        auth: { user: config.smtpUser, pass: config.smtpPass },
+        tls: { rejectUnauthorized: false },
+        connectionTimeout: 8000,
+      });
+      await transporter.verify();
+      report.smtpVerified = true;
+    } catch (err) {
+      report.smtpVerified = false;
+      report.smtpError = err?.response || err?.message || 'SMTP verification failed';
+    }
+  }
+
+  return report;
+};
+
+const buildPreBookingInvitationPayload = ({
+  visitorName,
+  email,
+  registrationLink,
+  expiryDate,
+  companyName,
+  purpose,
+  visitDate,
+  visitTime,
+  branch,
+}) => {
   const appName = companyName || 'FIC Visitor Management';
   const subject = `Complete Your Registration - ${appName}`;
+  const detailRows = [
+    visitDate ? `<p style="margin: 4px 0; font-size: 13px; color: #334155;"><strong>Visit Date:</strong> ${visitDate}${visitTime ? ` (${visitTime})` : ''}</p>` : '',
+    purpose ? `<p style="margin: 4px 0; font-size: 13px; color: #334155;"><strong>Purpose:</strong> ${purpose}</p>` : '',
+    branch ? `<p style="margin: 4px 0; font-size: 13px; color: #334155;"><strong>Branch / Location:</strong> ${branch}</p>` : '',
+  ].filter(Boolean).join('');
+
   const htmlBody = `
-    <div style="font-family: Arial, sans-serif; max-width: 600px; margin: 0 auto; padding: 20px; border: 1px solid #e2e8f0; rounded: 12px;">
+    <div style="font-family: Arial, sans-serif; max-width: 600px; margin: 0 auto; padding: 20px; border: 1px solid #e2e8f0; border-radius: 12px;">
       <div style="background-color: #0f172a; color: white; padding: 16px 24px; border-radius: 8px 8px 0 0; text-align: center;">
         <h2 style="margin: 0; font-size: 20px;">${appName}</h2>
       </div>
       <div style="padding: 24px; background-color: #ffffff;">
-        <p style="font-size: 16px; color: #1e293b;">Hello <strong>${visitorName}</strong>,</p>
-        <p style="font-size: 14px; color: #475569; line-height: 1.6;">Your pre-booking has been created successfully.</p>
-        <p style="font-size: 14px; color: #475569; line-height: 1.6;">Please complete your registration using the secure link below.</p>
+        <p style="font-size: 16px; color: #1e293b;">Hello <strong>${visitorName || 'Valued Visitor'}</strong>,</p>
+        <p style="font-size: 14px; color: #475569; line-height: 1.6;">Your pre-booking invitation has been created. Please complete your registration using the secure link below.</p>
+        ${detailRows ? `<div style="background-color: #f8fafc; border: 1px solid #e2e8f0; padding: 12px 16px; border-radius: 8px; margin: 16px 0;">${detailRows}</div>` : ''}
         
         <div style="text-align: center; margin: 30px 0;">
           <a href="${registrationLink}" target="_blank" style="background-color: #4f46e5; color: #ffffff; padding: 12px 28px; text-decoration: none; font-weight: bold; border-radius: 6px; display: inline-block; font-size: 14px;">Complete Registration</a>
@@ -147,7 +348,26 @@ const sendPreBookingInvitation = async ({ visitorName, email, registrationLink, 
       </div>
     </div>
   `;
-  return await sendEmail(email, subject, htmlBody);
+
+  return { email, subject, htmlBody };
+};
+
+const sendPreBookingInvitationWithDetails = async (params) => {
+  if (!params?.email || !params?.registrationLink) {
+    return {
+      sent: false,
+      provider: null,
+      error: 'Visitor email address or registration link is missing.',
+      details: [],
+    };
+  }
+  const { email, subject, htmlBody } = buildPreBookingInvitationPayload(params);
+  return await sendEmailWithDetails(email, subject, htmlBody);
+};
+
+const sendPreBookingInvitation = async (params) => {
+  const result = await sendPreBookingInvitationWithDetails(params);
+  return Boolean(result.sent);
 };
 
 const sendRegistrationConfirmation = async ({ visitorName, email, passUrl, bookingId, companyName }) => {
@@ -317,7 +537,10 @@ const sendRejectionEmail = async ({ visitorName, email }) => {
 
 module.exports = {
   sendEmail,
+  sendEmailWithDetails,
+  checkEmailServiceHealth,
   sendPreBookingInvitation,
+  sendPreBookingInvitationWithDetails,
   sendRegistrationConfirmation,
   sendVisitorInvitationEmail,
   sendPreBookingRequestReceived,

@@ -5,10 +5,12 @@ import {
 } from "lucide-react";
 import { useNavigate, useLocation } from "react-router-dom";
 import { useAuth } from '../context/AuthContext';
+import { useVisitors } from '../context/VisitorContext';
 import { io } from "socket.io-client";
 import VisitorHistoryModal from '../components/visitors/VisitorHistoryModal';
 import VisitorRescheduleModal from '../components/visitors/VisitorRescheduleModal';
-import { formatDisplayTime, formatDisplayDateTime, formatDisplayDate } from '../utils/dateUtils';
+import { formatDisplayTime, formatDisplayDateTime, formatDisplayDate, formatDateToYMD, isFutureDateString } from '../utils/dateUtils';
+import ReportDatePicker from '../components/reports/ReportDatePicker';
 
 const API_URL = import.meta.env.VITE_API_URL || (window.location.hostname === 'localhost' ? 'http://localhost:5000' : 'https://zone-monitor.onrender.com');
 
@@ -16,6 +18,7 @@ export default function SuperAdminPreBookings() {
   const navigate = useNavigate();
   const location = useLocation();
   const { user, hasApprovalPermission } = useAuth();
+  const { refreshVisitors } = useVisitors();
   const [preBookings, setPreBookings] = useState([]);
   const [loading, setLoading] = useState(true);
   const [selectedVisitor, setSelectedVisitor] = useState(null);
@@ -39,6 +42,7 @@ export default function SuperAdminPreBookings() {
   const [reportSearchQuery, setReportSearchQuery] = useState("");
   const [reportStatusFilter, setReportStatusFilter] = useState("ALL");
   const [reportDateFilter, setReportDateFilter] = useState("");
+  const [reportDateError, setReportDateError] = useState("");
   const [reportHrFilter, setReportHrFilter] = useState("ALL");
   const [hrUsers, setHrUsers] = useState([]);
   const formatVisitorId = (rawId, index = 0) => {
@@ -275,7 +279,9 @@ export default function SuperAdminPreBookings() {
 
     const matchesDate =
       !reportDateFilter ||
-      (r.visitDate && new Date(r.visitDate).toISOString().split("T")[0] === reportDateFilter);
+      (!isFutureDateString(reportDateFilter) &&
+        Boolean(r.visitDate) &&
+        formatDateToYMD(r.visitDate) === reportDateFilter);
 
     return matchesQuery && matchesStatus && matchesHR && matchesDate;
   });
@@ -440,6 +446,7 @@ export default function SuperAdminPreBookings() {
       setApprovedQR(result.data);
       setSelectedVisitor(null);
       await fetchPreBookings();
+      if (typeof refreshVisitors === 'function') refreshVisitors();
     } catch (error) {
       console.error("Approve error:", error);
       alert(error.message);
@@ -459,6 +466,7 @@ export default function SuperAdminPreBookings() {
       if (!response.ok) throw new Error(result.message || "Rejection failed");
       setSelectedVisitor(null);
       await fetchPreBookings();
+      if (typeof refreshVisitors === 'function') refreshVisitors();
     } catch (error) {
       console.error("Reject error:", error);
       alert(error.message);
@@ -509,6 +517,7 @@ export default function SuperAdminPreBookings() {
       alert("Visitor re-approved successfully.");
 
       await fetchPreBookings();
+      if (typeof refreshVisitors === 'function') refreshVisitors();
     } catch (error) {
       console.error("Re-Approve Error:", error);
       alert("Something went wrong while re-approving.");
@@ -526,6 +535,7 @@ export default function SuperAdminPreBookings() {
       });
       if (res.ok) {
         setPreBookings(prev => (Array.isArray(prev) ? prev : []).filter(p => (p._id || p.id) !== id && p.visitorId !== id));
+        if (typeof refreshVisitors === 'function') refreshVisitors();
       } else {
         const data = await res.json().catch(() => ({}));
         alert(data.message || 'Failed to delete pre-booking.');
@@ -672,11 +682,11 @@ export default function SuperAdminPreBookings() {
                   ))}
                 </select>
 
-                <input 
-                  type="date" 
+                <ReportDatePicker
                   value={reportDateFilter}
-                  onChange={(e) => setReportDateFilter(e.target.value)}
-                  className="px-3 py-2 border border-gray-200 rounded-lg text-sm text-gray-600 focus:outline-none focus:ring-2 focus:ring-[var(--color-brand-indigo)]"
+                  onChange={setReportDateFilter}
+                  error={reportDateError}
+                  onError={setReportDateError}
                 />
 
                 <button
@@ -685,6 +695,7 @@ export default function SuperAdminPreBookings() {
                     setReportStatusFilter("ALL");
                     setReportHrFilter("ALL");
                     setReportDateFilter("");
+                    setReportDateError("");
                   }}
                   className="px-4 py-2 bg-slate-100 hover:bg-slate-200 text-slate-700 font-bold rounded-lg text-sm transition-colors border border-gray-200"
                 >
@@ -705,6 +716,12 @@ export default function SuperAdminPreBookings() {
                 </button>
               </div>
             </div>
+
+            {reportDateError && (
+              <div className="px-3 py-2 rounded-lg bg-red-50 border border-red-200 text-red-700 text-xs font-semibold" role="alert">
+                {reportDateError}
+              </div>
+            )}
 
             {/* Reports Table */}
             <div className="overflow-x-auto border border-gray-100 rounded-xl">

@@ -1,3 +1,4 @@
+const mongoose = require('mongoose');
 const crypto = require("crypto");
 const PreBooking = require("../models/PreBooking");
 const QRCode = require('qrcode');
@@ -316,9 +317,21 @@ const getAllPreBookings = async (req, res) => {
       .populate('assignedHr', 'name email')
       .sort({ createdAt: -1 });
 
+    res.set('Cache-Control', 'no-store, no-cache, must-revalidate, private');
+
+    const pendingCount = preBookings.filter((pb) => {
+      const upperStatus = String(pb?.status || '').trim().toUpperCase();
+      const upperApproval = String(pb?.approvalStatus || '').trim().toUpperCase();
+      return (
+        ['PENDING', 'PENDING APPROVAL', 'PENDING_APPROVAL'].includes(upperStatus) &&
+        !['APPROVED', 'REJECTED'].includes(upperApproval)
+      );
+    }).length;
+
     return res.status(200).json({
       success: true,
       count: preBookings.length,
+      pendingCount,
       data: preBookings,
     });
   } catch (error) {
@@ -332,77 +345,105 @@ const getAllPreBookings = async (req, res) => {
   }
 };
 
+const hasPreBookingApprovalPermission = async (req) => {
+  const rawRole = (req.user && req.user.role) ? req.user.role : req.userRole;
+  const role = rawRole ? rawRole.toUpperCase().replace(/\s+/g, '_') : '';
+  const isSaaSAdmin = rawRole === 'SaaS Super Admin' || role === 'SAAS_SUPER_ADMIN' || (req.userId && String(req.userId).startsWith('bootstrap-'));
+
+  const allowedRoles = ['SUPER_ADMIN', 'SAAS_SUPER_ADMIN', 'MD', 'SENIOR_HR', 'ADMIN', 'BRANCH_ADMIN', 'HR'];
+  const isRoleAllowed = allowedRoles.includes(role);
+
+  const allowedApprovers = ['sandeep', 'avinash', 'agila', 'jeo', 'joe christo', 'vaideeswari'];
+  const userNameLower = req.userName ? req.userName.toLowerCase().trim() : '';
+  const isNamedAllowed = allowedApprovers.some(allowed => userNameLower.includes(allowed));
+
+  let hasDbPerm = false;
+  if (role) {
+    const ApprovalPermission = require('../models/ApprovalPermission');
+    const perm = await ApprovalPermission.findOne({ role });
+    if (perm && perm.canApprove) hasDbPerm = true;
+  }
+
+  return isSaaSAdmin || isRoleAllowed || isNamedAllowed || hasDbPerm;
+};
+
 // Approve Pre-Booking and generate QR token
 const approvePreBooking = async (req, res) => {
   try {
     const { id } = req.params;
 
-    const preBooking = await PreBooking.findById(id);
-
-    if (!preBooking) {
+    if (!mongoose.isValidObjectId(id)) {
       return res.status(404).json({
         success: false,
         message: "Pre-Booking not found.",
       });
     }
 
-    const company = await require('../models/Company').findOne({ code: req.companyId || 'FIC001' });
-    
-    // Check if the user is authorized to approve
-    const rawRole = (req.user && req.user.role) ? req.user.role : req.userRole;
-    const role = rawRole ? rawRole.toUpperCase().replace(/\s+/g, '_') : '';
-    const isSaaSAdmin = rawRole === 'SaaS Super Admin' || role === 'SAAS_SUPER_ADMIN' || (req.userId && String(req.userId).startsWith('bootstrap-'));
-    
-    const allowedRoles = ['SUPER_ADMIN', 'SAAS_SUPER_ADMIN', 'MD', 'SENIOR_HR', 'ADMIN', 'BRANCH_ADMIN', 'HR'];
-    const isRoleAllowed = allowedRoles.includes(role);
-    
-    const allowedApprovers = ['sandeep', 'avinash', 'agila', 'jeo', 'joe christo', 'vaideeswari'];
-    const userNameLower = req.userName ? req.userName.toLowerCase().trim() : '';
-    const isNamedAllowed = allowedApprovers.some(allowed => userNameLower.includes(allowed));
+    const existingBooking = await PreBooking.findById(id);
 
-    let hasDbPerm = false;
-    if (role) {
-      const ApprovalPermission = require('../models/ApprovalPermission');
-      const perm = await ApprovalPermission.findOne({ role });
-      if (perm && perm.canApprove) hasDbPerm = true;
+    if (!existingBooking) {
+      return res.status(404).json({
+        success: false,
+        message: "Pre-Booking not found.",
+      });
     }
 
-    if (!isSaaSAdmin && !isRoleAllowed && !isNamedAllowed && !hasDbPerm) {
+    const isAuthorized = await hasPreBookingApprovalPermission(req);
+    if (!isAuthorized) {
       return res.status(403).json({
         success: false,
         message: "You do not have permission to approve pre-bookings."
       });
     }
 
-    if (preBooking.status !== "PENDING") {
+    if (String(existingBooking.status || '').toUpperCase() !== "PENDING") {
       return res.status(400).json({
         success: false,
-        message: `Cannot approve a booking with status ${preBooking.status}.`,
+        currentStatus: existingBooking.status,
+        message: `Cannot approve a booking with status ${existingBooking.status}.`,
       });
     }
 
     const qrToken = crypto.randomBytes(32).toString("hex");
+    const approvedAt = new Date();
 
-    preBooking.status = "APPROVED";
-    preBooking.qrToken = qrToken;
-    preBooking.approvedAt = new Date();
+    const preBooking = await PreBooking.findOneAndUpdate(
+      { _id: id, status: "PENDING" },
+      {
+        $set: {
+          status: "APPROVED",
+          approvalStatus: "APPROVED",
+          qrToken,
+          approvedAt,
+          approvalDetails: {
+            approvedBy: req.userId,
+            approvedByRole: req.userRole,
+            approvedAt,
+            method: 'Dashboard'
+          }
+        },
+        $push: {
+          statusHistory: {
+            status: 'APPROVED',
+            changedBy: req.userId,
+            changedByRole: req.userRole,
+            changedAt: approvedAt,
+            reason: ''
+          }
+        }
+      },
+      { new: true }
+    );
 
-    preBooking.approvalDetails = {
-      approvedBy: req.userId,
-      approvedByRole: req.userRole,
-      approvedAt: new Date(),
-      method: 'Dashboard'
-    };
-
-    preBooking.statusHistory.push({
-      status: 'APPROVED',
-      changedBy: req.userId,
-      changedByRole: req.userRole,
-      changedAt: new Date(),
-      reason: ''
-    });
-
-    await preBooking.save();
+    if (!preBooking) {
+      const latest = await PreBooking.findById(id).select('status');
+      const currentStatus = latest?.status || 'UNKNOWN';
+      return res.status(400).json({
+        success: false,
+        currentStatus,
+        message: `Cannot approve a booking with status ${currentStatus}.`,
+      });
+    }
 
     try {
       await sendApprovalEmail(preBooking);
@@ -476,11 +517,8 @@ const approvePreBooking = async (req, res) => {
     return res.status(200).json({
       success: true,
       message: "Pre-Booking approved successfully.",
-      data: {
-        visitorId: preBooking.visitorId,
-        qrToken: preBooking.qrToken,
-        status: preBooking.status,
-      },
+      data: preBooking,
+      currentStatus: preBooking.status,
     });
   } catch (error) {
     console.error("Approve Pre-Booking Error:", error);
@@ -498,56 +536,75 @@ const rejectPreBooking = async (req, res) => {
   try {
     const { id } = req.params;
 
-    const preBooking = await PreBooking.findById(id);
-
-    if (!preBooking) {
+    if (!mongoose.isValidObjectId(id)) {
       return res.status(404).json({
         success: false,
         message: "Pre-Booking not found.",
       });
     }
 
-    // Check if the user is authorized to reject
-    const rawRoleReject = (req.user && req.user.role) ? req.user.role : req.userRole;
-    const roleReject = rawRoleReject ? rawRoleReject.toUpperCase().replace(/\s+/g, '_') : '';
-    const isSaaSAdminReject = rawRoleReject === 'SaaS Super Admin' || roleReject === 'SAAS_SUPER_ADMIN' || (req.userId && String(req.userId).startsWith('bootstrap-'));
-    
-    const allowedRolesReject = ['SUPER_ADMIN', 'SAAS_SUPER_ADMIN', 'MD', 'SENIOR_HR', 'ADMIN', 'BRANCH_ADMIN', 'HR'];
-    const isRoleAllowedReject = allowedRolesReject.includes(roleReject);
-    
-    const allowedApproversReject = ['sandeep', 'avinash', 'agila', 'jeo', 'joe christo', 'vaideeswari'];
-    const userNameLowerReject = req.userName ? req.userName.toLowerCase().trim() : '';
-    const isNamedAllowedReject = allowedApproversReject.some(allowed => userNameLowerReject.includes(allowed));
+    const existingBooking = await PreBooking.findById(id);
 
-    let hasDbPermReject = false;
-    if (roleReject) {
-      const ApprovalPermission = require('../models/ApprovalPermission');
-      const perm = await ApprovalPermission.findOne({ role: roleReject });
-      if (perm && perm.canApprove) hasDbPermReject = true;
+    if (!existingBooking) {
+      return res.status(404).json({
+        success: false,
+        message: "Pre-Booking not found.",
+      });
     }
 
-    if (!isSaaSAdminReject && !isRoleAllowedReject && !isNamedAllowedReject && !hasDbPermReject) {
+    const isAuthorized = await hasPreBookingApprovalPermission(req);
+    if (!isAuthorized) {
       return res.status(403).json({
         success: false,
         message: "You do not have permission to reject pre-bookings."
       });
     }
 
-    if (preBooking.status !== "PENDING") {
+    if (String(existingBooking.status || '').toUpperCase() !== "PENDING") {
       return res.status(400).json({
         success: false,
-        message: `Cannot reject a booking with status ${preBooking.status}.`,
+        currentStatus: existingBooking.status,
+        message: `Cannot reject a booking with status ${existingBooking.status}.`,
       });
     }
 
-    preBooking.status = "REJECTED";
-    preBooking.rejectedAt = new Date();
-    preBooking.qrToken = undefined;
-    preBooking.activeBookingKey = undefined;
-    preBooking.activeEmailLock = undefined;
-    preBooking.activeMobileLock = undefined;
+    const rejectedAt = new Date();
+    const preBooking = await PreBooking.findOneAndUpdate(
+      { _id: id, status: "PENDING" },
+      {
+        $set: {
+          status: "REJECTED",
+          approvalStatus: "REJECTED",
+          rejectedAt
+        },
+        $unset: {
+          qrToken: 1,
+          activeBookingKey: 1,
+          activeEmailLock: 1,
+          activeMobileLock: 1
+        },
+        $push: {
+          statusHistory: {
+            status: 'REJECTED',
+            changedBy: req.userId,
+            changedByRole: req.userRole,
+            changedAt: rejectedAt,
+            reason: req.body?.remarks || ''
+          }
+        }
+      },
+      { new: true }
+    );
 
-    await preBooking.save();
+    if (!preBooking) {
+      const latest = await PreBooking.findById(id).select('status');
+      const currentStatus = latest?.status || 'UNKNOWN';
+      return res.status(400).json({
+        success: false,
+        currentStatus,
+        message: `Cannot reject a booking with status ${currentStatus}.`,
+      });
+    }
 
     // Send notifications to Super Admins and the assigned HR
     try {
@@ -609,10 +666,8 @@ const rejectPreBooking = async (req, res) => {
     return res.status(200).json({
       success: true,
       message: "Pre-Booking rejected successfully.",
-      data: {
-        visitorId: preBooking.visitorId,
-        status: preBooking.status,
-      },
+      data: preBooking,
+      currentStatus: preBooking.status,
     });
   } catch (error) {
     console.error("Reject Pre-Booking Error:", error);
@@ -1260,14 +1315,73 @@ const getPreBookingReports = async (req, res) => {
       });
     }
 
+    const now = new Date();
+    const todayStr = `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, '0')}-${String(now.getDate()).padStart(2, '0')}`;
+    const parseValidDateFilter = (rawVal) => {
+      if (!rawVal) return null;
+      const trimmed = String(rawVal).trim().split('T')[0];
+      if (!/^\d{4}-\d{2}-\d{2}$/.test(trimmed)) {
+        return { invalid: 'Invalid date format. Expected YYYY-MM-DD.' };
+      }
+      const [y, m, d] = trimmed.split('-').map(Number);
+      const parsed = new Date(`${trimmed}T00:00:00`);
+      if (
+        isNaN(parsed.getTime()) ||
+        parsed.getFullYear() !== y ||
+        parsed.getMonth() + 1 !== m ||
+        parsed.getDate() !== d
+      ) {
+        return { invalid: 'Invalid calendar date.' };
+      }
+      if (trimmed > todayStr) {
+        return { future: true, invalid: 'Future dates cannot be selected in report filters.' };
+      }
+      return { dateStr: trimmed };
+    };
 
-    const reports = await PreBooking.find({
+    const singleDate = parseValidDateFilter(req.query.date);
+    const startDate = parseValidDateFilter(req.query.startDate);
+    const endDate = parseValidDateFilter(req.query.endDate);
+
+    for (const check of [singleDate, startDate, endDate]) {
+      if (check?.invalid) {
+        return res.status(400).json({
+          success: false,
+          message: check.invalid
+        });
+      }
+    }
+
+    if (startDate?.dateStr && endDate?.dateStr && startDate.dateStr > endDate.dateStr) {
+      return res.status(400).json({
+        success: false,
+        message: 'Start date cannot be after end date.'
+      });
+    }
+
+    const reportQuery = {
       hostEmployee: { $not: /direct\s*visit/i },
       visitPurpose: { $not: /direct\s*visit/i },
       registrationType: { $not: /direct/i },
       visitType: { $not: /direct/i },
       visitorType: { $not: /direct|NEW_VISITOR/i }
-    })
+    };
+
+    if (singleDate?.dateStr) {
+      const start = new Date(`${singleDate.dateStr}T00:00:00`);
+      const end = new Date(`${singleDate.dateStr}T23:59:59.999`);
+      reportQuery.visitDate = { $gte: start, $lte: end };
+    } else if (startDate?.dateStr || endDate?.dateStr) {
+      reportQuery.visitDate = {};
+      if (startDate?.dateStr) {
+        reportQuery.visitDate.$gte = new Date(`${startDate.dateStr}T00:00:00`);
+      }
+      if (endDate?.dateStr) {
+        reportQuery.visitDate.$lte = new Date(`${endDate.dateStr}T23:59:59.999`);
+      }
+    }
+
+    const reports = await PreBooking.find(reportQuery)
       .populate("assignedHr", "name email")
       .sort({ createdAt: -1 });
 
@@ -1470,9 +1584,6 @@ const reApprovePreBooking = async (req, res) => {
         message: "Only Super Admin can re-approve rejected pre-bookings."
       });
     }
-
-    const mongoose = require("mongoose");
-    const crypto = require("crypto");
 
     const query = {
       $and: [
@@ -1778,7 +1889,6 @@ const updatePreBooking = async (req, res) => {
       status
     } = req.body;
 
-    const mongoose = require('mongoose');
     const searchConditions = [
       { visitorId: id },
       { visitId: id }

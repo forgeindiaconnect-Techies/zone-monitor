@@ -1,5 +1,6 @@
 const express = require('express');
 const router = express.Router();
+const mongoose = require('mongoose');
 const crypto = require('crypto');
 const bcrypt = require('bcrypt');
 const RegistrationToken = require('../models/RegistrationToken');
@@ -7,7 +8,66 @@ const Visitor = require('../models/Visitor');
 const VisitorProfile = require('../models/VisitorProfile');
 const User = require('../models/User');
 const Notification = require('../models/Notification');
-const { sendPreBookingInvitation, sendRegistrationConfirmation } = require('../utils/emailService');
+const authMiddleware = require('../middleware/authMiddleware');
+const {
+  sendPreBookingInvitationWithDetails,
+  checkEmailServiceHealth,
+  sendRegistrationConfirmation
+} = require('../utils/emailService');
+
+// Authenticate all invitation management routes except public visitor token verification/registration
+router.use((req, res, next) => {
+  if (req.path.startsWith('/verify/') || req.path === '/register') {
+    return next();
+  }
+  return authMiddleware(req, res, next);
+});
+
+const getFrontendUrl = (req) => {
+  const envUrl = String(process.env.FRONTEND_URL || '').replace(/[\r\n\t]/g, '').trim().replace(/\/+$/, '');
+  if (envUrl) {
+    return envUrl;
+  }
+  const originUrl = String(req?.headers?.origin || '').trim().replace(/\/+$/, '');
+  if (originUrl && !/^https?:\/\/(localhost|127\.0\.0\.1)(:\d+)?$/i.test(originUrl)) {
+    return originUrl;
+  }
+  return 'https://zone-monitor.vercel.app';
+};
+
+const buildRegistrationLink = (req, token) => `${getFrontendUrl(req)}/pre-register?token=${token}`;
+
+const buildInvitationTenantFilter = (req, id) => {
+  const query = { _id: id };
+  const companyId = req.companyId ? String(req.companyId).toUpperCase() : '';
+  const isGlobalScope =
+    req.userRole === 'SaaS Super Admin' ||
+    !companyId ||
+    ['ALL', 'SYSTEM', 'FIC001', 'COMP001'].includes(companyId);
+
+  if (!isGlobalScope) {
+    query.companyId = companyId;
+  }
+  return query;
+};
+
+const dispatchInvitationEmail = (invitation, registrationLink) => {
+  const expiryDateStr = new Date(invitation.expiresAt).toLocaleString('en-US', {
+    dateStyle: 'medium',
+    timeStyle: 'short'
+  });
+  return sendPreBookingInvitationWithDetails({
+    visitorName: invitation.visitorName,
+    email: invitation.email,
+    registrationLink,
+    expiryDate: expiryDateStr,
+    companyName: invitation.companyName,
+    purpose: invitation.purpose,
+    visitDate: invitation.visitDate,
+    visitTime: invitation.visitTime,
+    branch: invitation.branch
+  });
+};
 
 // Helper to log audit actions
 const logAction = async (req, action, targetModule, details) => {
@@ -40,9 +100,7 @@ router.post('/create', async (req, res) => {
     const token = crypto.randomBytes(32).toString('hex');
     const expiresAt = new Date(Date.now() + 48 * 3600 * 1000); // 48 Hours
 
-    const frontendUrl = process.env.FRONTEND_URL || 'https://zone-monitor.vercel.app';
-    const registrationLink = `${frontendUrl}/pre-register?token=${token}`;
-    const expiryDateStr = expiresAt.toLocaleString('en-US', { dateStyle: 'medium', timeStyle: 'short' });
+    const registrationLink = buildRegistrationLink(req, token);
 
     const newToken = new RegistrationToken({
       token,
@@ -59,34 +117,38 @@ router.post('/create', async (req, res) => {
       hostEmployee: hostEmployee || '',
       notes: notes || '',
       expiresAt,
-      status: sendEmailNow !== false ? 'Invitation Sent' : 'Pending Invitation',
+      status: 'Pending Invitation',
       createdBy: req.user ? req.user.name : 'Admin'
     });
 
     const savedToken = await newToken.save();
 
-    let emailSent = false;
+    let emailResult = { sent: false, provider: null, messageId: null, error: null };
     if (sendEmailNow !== false) {
-      emailSent = await sendPreBookingInvitation({
-        visitorName: savedToken.visitorName,
-        email: savedToken.email,
-        registrationLink,
-        expiryDate: expiryDateStr,
-        companyName: savedToken.companyName
-      });
+      emailResult = await dispatchInvitationEmail(savedToken, registrationLink);
+      if (emailResult.sent) {
+        savedToken.status = 'Invitation Sent';
+        await savedToken.save();
+      }
     }
 
     await logAction(req, 'Created Pre-Booking Invitation', 'Visitors', {
       email,
       token,
-      status: 'Success'
+      emailSent: Boolean(emailResult.sent),
+      provider: emailResult.provider || undefined,
+      error: emailResult.error || undefined,
+      status: sendEmailNow === false || emailResult.sent ? 'Success' : 'Warning'
     });
 
     res.status(201).json({
       success: true,
       invitation: savedToken,
       registrationLink,
-      emailSent
+      emailSent: Boolean(emailResult.sent),
+      provider: emailResult.provider || null,
+      messageId: emailResult.messageId || null,
+      emailError: emailResult.sent ? null : (emailResult.error || null)
     });
   } catch (err) {
     console.error('Create Invitation Error:', err);
@@ -273,6 +335,10 @@ router.get('/list', async (req, res) => {
       query.branch = { $regex: new RegExp(bRegex, 'i') };
     }
 
+    if (status && status !== 'All') {
+      query.status = status;
+    }
+
     if (search) {
       query.$or = [
         { visitorName: { $regex: search, $options: 'i' } },
@@ -282,6 +348,7 @@ router.get('/list', async (req, res) => {
     }
 
     const invitations = await RegistrationToken.find(query).sort({ createdAt: -1 });
+    res.set('Cache-Control', 'no-store, no-cache, must-revalidate, private');
     res.json(invitations);
   } catch (err) {
     res.status(500).json({ message: err.message });
@@ -291,39 +358,93 @@ router.get('/list', async (req, res) => {
 // 5. Resend Invitation Email
 router.post('/:id/resend', async (req, res) => {
   try {
-    const invitation = await RegistrationToken.findOne({ _id: req.params.id, companyId: req.companyId });
-    if (!invitation) return res.status(404).json({ message: 'Invitation not found' });
-
-    if (invitation.used || invitation.cancelled) {
-      return res.status(400).json({ message: 'Cannot resend email for a used or cancelled invitation.' });
+    const { id } = req.params;
+    if (!mongoose.isValidObjectId(id)) {
+      return res.status(400).json({ success: false, message: 'Invalid invitation ID.' });
     }
 
-    const frontendUrl = process.env.FRONTEND_URL || 'https://fic-visitor-1.vercel.app';
-    const registrationLink = `${frontendUrl}/pre-register?token=${invitation.token}`;
-    const expiryDateStr = new Date(invitation.expiresAt).toLocaleString('en-US', { dateStyle: 'medium', timeStyle: 'short' });
+    const invitation = await RegistrationToken.findOne(buildInvitationTenantFilter(req, id));
+    if (!invitation) {
+      return res.status(404).json({ success: false, message: 'Invitation not found.' });
+    }
 
-    await sendPreBookingInvitation({
-      visitorName: invitation.visitorName,
-      email: invitation.email,
-      registrationLink,
-      expiryDate: expiryDateStr,
-      companyName: invitation.companyName
-    });
+    if (invitation.used || invitation.cancelled) {
+      return res.status(400).json({ success: false, message: 'Cannot send email for a used or cancelled invitation.' });
+    }
+
+    if (new Date() > new Date(invitation.expiresAt)) {
+      return res.status(400).json({
+        success: false,
+        expired: true,
+        message: 'This invitation link has expired. Please regenerate a new link before sending.'
+      });
+    }
+
+    if (!invitation.email) {
+      return res.status(400).json({ success: false, message: 'Visitor email address is missing on this invitation.' });
+    }
+
+    const registrationLink = buildRegistrationLink(req, invitation.token);
+    const emailResult = await dispatchInvitationEmail(invitation, registrationLink);
+
+    if (!emailResult.sent) {
+      await logAction(req, 'Failed Sending Pre-Booking Invitation', 'Visitors', {
+        invitationId: invitation._id,
+        email: invitation.email,
+        error: emailResult.error,
+        details: emailResult.details,
+        status: 'Failed'
+      });
+      return res.status(502).json({
+        success: false,
+        emailSent: false,
+        message: emailResult.error
+          ? `Email delivery failed: ${emailResult.error}`
+          : 'Email service failed to deliver the invitation. Please verify email configuration or copy/share the registration link directly.',
+        emailDetails: emailResult.details || [],
+        registrationLink,
+        invitation
+      });
+    }
 
     invitation.status = 'Invitation Sent';
     await invitation.save();
 
-    res.json({ success: true, message: 'Invitation email resent successfully.' });
+    await logAction(req, 'Sent Pre-Booking Invitation', 'Visitors', {
+      invitationId: invitation._id,
+      email: invitation.email,
+      provider: emailResult.provider,
+      messageId: emailResult.messageId,
+      status: 'Success'
+    });
+
+    res.json({
+      success: true,
+      emailSent: true,
+      provider: emailResult.provider,
+      messageId: emailResult.messageId,
+      message: `Invitation email accepted for delivery to ${invitation.email}.`,
+      invitation,
+      registrationLink
+    });
   } catch (err) {
-    res.status(500).json({ message: err.message });
+    console.error('Resend Invitation Error:', err);
+    res.status(500).json({ success: false, message: err.message || 'Failed to send invitation email.' });
   }
 });
 
 // 6. Regenerate Token & Resend Link
 router.post('/:id/regenerate', async (req, res) => {
   try {
-    const invitation = await RegistrationToken.findOne({ _id: req.params.id, companyId: req.companyId });
-    if (!invitation) return res.status(404).json({ message: 'Invitation not found' });
+    const { id } = req.params;
+    if (!mongoose.isValidObjectId(id)) {
+      return res.status(400).json({ success: false, message: 'Invalid invitation ID.' });
+    }
+
+    const invitation = await RegistrationToken.findOne(buildInvitationTenantFilter(req, id));
+    if (!invitation) {
+      return res.status(404).json({ success: false, message: 'Invitation not found.' });
+    }
 
     const newToken = crypto.randomBytes(32).toString('hex');
     const newExpiresAt = new Date(Date.now() + 48 * 3600 * 1000);
@@ -332,33 +453,55 @@ router.post('/:id/regenerate', async (req, res) => {
     invitation.expiresAt = newExpiresAt;
     invitation.used = false;
     invitation.cancelled = false;
-    invitation.status = 'Invitation Sent';
+    invitation.status = 'Pending Invitation';
 
     await invitation.save();
 
-    const frontendUrl = process.env.FRONTEND_URL || 'https://fic-visitor-1.vercel.app';
-    const registrationLink = `${frontendUrl}/pre-register?token=${newToken}`;
-    const expiryDateStr = newExpiresAt.toLocaleString('en-US', { dateStyle: 'medium', timeStyle: 'short' });
+    const registrationLink = buildRegistrationLink(req, newToken);
+    const emailResult = await dispatchInvitationEmail(invitation, registrationLink);
 
-    await sendPreBookingInvitation({
-      visitorName: invitation.visitorName,
+    if (emailResult.sent) {
+      invitation.status = 'Invitation Sent';
+      await invitation.save();
+    }
+
+    await logAction(req, 'Regenerated Pre-Booking Invitation', 'Visitors', {
+      invitationId: invitation._id,
       email: invitation.email,
-      registrationLink,
-      expiryDate: expiryDateStr,
-      companyName: invitation.companyName
+      emailSent: Boolean(emailResult.sent),
+      provider: emailResult.provider || undefined,
+      error: emailResult.error || undefined,
+      status: emailResult.sent ? 'Success' : 'Failed'
     });
 
-    res.json({ success: true, message: 'Registration link regenerated and resent successfully.', registrationLink });
+    res.json({
+      success: true,
+      emailSent: Boolean(emailResult.sent),
+      provider: emailResult.provider || null,
+      messageId: emailResult.messageId || null,
+      emailError: emailResult.sent ? null : (emailResult.error || null),
+      message: emailResult.sent
+        ? `New registration link generated and emailed to ${invitation.email}.`
+        : `New registration link generated, but email delivery failed (${emailResult.error || 'provider error'}). You can copy or share the link manually.`,
+      invitation,
+      registrationLink
+    });
   } catch (err) {
-    res.status(500).json({ message: err.message });
+    console.error('Regenerate Invitation Error:', err);
+    res.status(500).json({ success: false, message: err.message || 'Failed to regenerate invitation.' });
   }
 });
 
 // 7. Cancel Invitation
 router.post('/:id/cancel', async (req, res) => {
   try {
-    const invitation = await RegistrationToken.findOne({ _id: req.params.id, companyId: req.companyId });
-    if (!invitation) return res.status(404).json({ message: 'Invitation not found' });
+    const { id } = req.params;
+    if (!mongoose.isValidObjectId(id)) {
+      return res.status(400).json({ success: false, message: 'Invalid invitation ID.' });
+    }
+
+    const invitation = await RegistrationToken.findOne(buildInvitationTenantFilter(req, id));
+    if (!invitation) return res.status(404).json({ success: false, message: 'Invitation not found.' });
 
     invitation.cancelled = true;
     invitation.status = 'Cancelled';
@@ -366,7 +509,7 @@ router.post('/:id/cancel', async (req, res) => {
 
     res.json({ success: true, message: 'Invitation cancelled successfully.' });
   } catch (err) {
-    res.status(500).json({ message: err.message });
+    res.status(500).json({ success: false, message: err.message });
   }
 });
 
@@ -385,5 +528,40 @@ const clearAllHandler = async (req, res) => {
 
 router.delete('/clear-all', clearAllHandler);
 router.post('/clear-all', clearAllHandler);
+
+// Check Email Provider Health (Admin Diagnostic)
+router.get('/email-health', async (req, res) => {
+  try {
+    const health = await checkEmailServiceHealth();
+    res.set('Cache-Control', 'no-store, no-cache, must-revalidate, private');
+    return res.json({ success: true, health });
+  } catch (err) {
+    return res.status(500).json({ success: false, message: err.message });
+  }
+});
+
+// 9. Get Single Invitation Details (Admin)
+router.get('/:id', async (req, res) => {
+  try {
+    const { id } = req.params;
+    if (!mongoose.isValidObjectId(id)) {
+      return res.status(400).json({ success: false, message: 'Invalid invitation ID.' });
+    }
+
+    const invitation = await RegistrationToken.findOne(buildInvitationTenantFilter(req, id));
+    if (!invitation) {
+      return res.status(404).json({ success: false, message: 'Invitation not found.' });
+    }
+
+    const registrationLink = buildRegistrationLink(req, invitation.token);
+    return res.json({
+      success: true,
+      invitation,
+      registrationLink
+    });
+  } catch (err) {
+    return res.status(500).json({ success: false, message: err.message });
+  }
+});
 
 module.exports = router;

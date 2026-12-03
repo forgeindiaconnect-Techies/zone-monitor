@@ -5,17 +5,24 @@ const crypto = require('crypto');
 const Payment = require('../models/Payment');
 const Company = require('../models/Company');
 const authMiddleware = require('../middleware/authMiddleware');
+const { getCompanySubscriptionHistory } = require('../services/subscriptionHistoryService');
 
 
-// Initialize Razorpay
-// We use fallback keys if env vars are missing so the app doesn't crash during development
-const razorpay = new Razorpay({
-  key_id: process.env.RAZORPAY_KEY_ID || 'rzp_test_fallback_id',
-  key_secret: process.env.RAZORPAY_KEY_SECRET || 'fallback_secret'
+const getRazorpayConfig = () => ({
+  keyId: (process.env.RAZORPAY_KEY_ID || '').trim(),
+  keySecret: (process.env.RAZORPAY_KEY_SECRET || '').trim()
 });
 
-console.log("Razorpay Key:", process.env.RAZORPAY_KEY_ID);
-console.log("Razorpay Secret Loaded:", !!process.env.RAZORPAY_KEY_SECRET);
+const getRazorpayClient = () => {
+  const { keyId, keySecret } = getRazorpayConfig();
+  return new Razorpay({
+    key_id: keyId || 'rzp_test_fallback_id',
+    key_secret: keySecret || 'fallback_secret'
+  });
+};
+
+console.log("Razorpay Key Configured:", !!getRazorpayConfig().keyId);
+console.log("Razorpay Secret Loaded:", !!getRazorpayConfig().keySecret);
 
 router.use(authMiddleware);
 
@@ -36,32 +43,48 @@ router.post('/create-order', async (req, res) => {
       return res.status(400).json({ message: 'Amount, plan, and durationDays are required' });
     }
 
+    const { keyId, keySecret } = getRazorpayConfig();
+    if (!keyId || !keySecret || keyId === 'rzp_test_fallback_id' || keySecret === 'fallback_secret') {
+      return res.status(400).json({
+        message: 'Razorpay is not configured. Please set valid RAZORPAY_KEY_ID and RAZORPAY_KEY_SECRET in .env.'
+      });
+    }
+
     const company = await Company.findOne({ code: companyId });
     if (!company) {
       return res.status(404).json({ message: 'Company not found' });
     }
 
+    const numericAmount = Number(amount);
+    if (!Number.isFinite(numericAmount) || numericAmount <= 0) {
+      return res.status(400).json({ message: 'Valid payment amount is required' });
+    }
+
     // Razorpay amount is in paise (multiply by 100)
     const options = {
-      amount: Math.round(amount * 100),
+      amount: Math.round(numericAmount * 100),
       currency: 'INR',
       receipt: `rcpt_${companyId}_${Date.now()}`
     };
 
+    const razorpay = getRazorpayClient();
     const order = await razorpay.orders.create(options);
 
     if (!order) {
       return res.status(500).json({ message: 'Error creating Razorpay order' });
     }
 
+    const baseAmount = Math.round(numericAmount / 1.18);
+    const gstAmount = numericAmount - baseAmount;
+
     // Save initial Payment record as Created
     const payment = new Payment({
       companyId: companyId,
       companyName: company.name,
       plan: plan,
-      amount: amount - Math.round(amount * 0.18), // Base amount roughly
-      gst: Math.round(amount * 0.18),
-      total: amount,
+      amount: baseAmount,
+      gst: gstAmount,
+      total: numericAmount,
       orderId: order.id,
       status: 'Created',
       durationDays: durationDays,
@@ -75,7 +98,7 @@ router.post('/create-order', async (req, res) => {
       orderId: order.id,
       amount: order.amount,
       currency: order.currency,
-      keyId: process.env.RAZORPAY_KEY_ID || 'rzp_test_fallback_id'
+      keyId
     });
   } catch (err) {
     console.error("=================================");
@@ -83,10 +106,14 @@ router.post('/create-order', async (req, res) => {
     console.error(err);
     console.error("=================================");
 
-    const errorMessage = err.error?.description || err.message || 'Error creating Razorpay order';
-    res.status(500).json({
-      message: errorMessage,
-      details: err
+    const rawDescription = err.error?.description || err.message || 'Error creating Razorpay order';
+    const isGatewayAuthError = err.statusCode === 401 || String(rawDescription).toLowerCase().includes('authentication failed');
+
+    res.status(isGatewayAuthError ? 502 : 500).json({
+      message: isGatewayAuthError
+        ? 'Razorpay gateway authentication failed. Please update RAZORPAY_KEY_ID and RAZORPAY_KEY_SECRET in .env with valid active keys and restart the backend.'
+        : rawDescription,
+      details: err.error || err.message
     });
   }
 });
@@ -98,7 +125,8 @@ router.post('/verify', async (req, res) => {
     const companyId = req.companyId;
 
     // Verify Signature
-    const secret = process.env.RAZORPAY_KEY_SECRET || 'fallback_secret';
+    const { keySecret } = getRazorpayConfig();
+    const secret = keySecret || 'fallback_secret';
     const body = razorpay_order_id + "|" + razorpay_payment_id;
     const expectedSignature = crypto
       .createHmac("sha256", secret)
@@ -134,10 +162,22 @@ router.post('/verify', async (req, res) => {
 
     // Update Company Subscription
     const company = await Company.findOne({ code: companyId });
+    if (!company) {
+      return res.status(404).json({ message: 'Company not found' });
+    }
     company.subscription = payment.plan;
     company.status = 'Active';
     // Add duration to today
     company.subscriptionExpiresAt = new Date(Date.now() + payment.durationDays * 24 * 60 * 60 * 1000);
+    if (!Array.isArray(company.upgradeHistory)) {
+      company.upgradeHistory = [];
+    }
+    company.upgradeHistory.push({
+      plan: payment.plan,
+      startDate: new Date(),
+      endDate: company.subscriptionExpiresAt,
+      updatedBy: req.userId || 'Razorpay'
+    });
     await company.save();
 
     res.json({
@@ -155,13 +195,12 @@ router.post('/verify', async (req, res) => {
 // GET /api/payment/history
 router.get('/history', async (req, res) => {
   try {
-    let query = {};
-    // If not SaaS Super Admin, only show their company's history
-    if (req.userRole !== 'SaaS Super Admin') {
-      query.companyId = req.companyId;
-    }
-    const payments = await Payment.find(query).sort({ paymentDate: -1 });
-    res.json(payments);
+    const records = await getCompanySubscriptionHistory({
+      companyId: req.companyId,
+      userRole: req.userRole
+    });
+    res.set('Cache-Control', 'no-store, no-cache, must-revalidate, private');
+    res.json(records);
   } catch (err) {
     console.error('Fetch payment history error:', err);
     res.status(500).json({ message: 'Internal Server Error' });

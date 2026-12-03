@@ -65,4 +65,81 @@ export const formatTimeTo12Hour = (timeVal) => {
   return formatDisplayTime(timeVal);
 };
 
+/**
+ * Formats a Date or date string into the user's local YYYY-MM-DD calendar date.
+ */
+export const formatDateToYMD = (dateVal) => {
+  if (!dateVal) return '';
+  if (typeof dateVal === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(dateVal.trim())) {
+    return dateVal.trim();
+  }
+  const d = dateVal instanceof Date ? dateVal : new Date(dateVal);
+  if (isNaN(d.getTime())) return '';
+  const year = d.getFullYear();
+  const month = String(d.getMonth() + 1).padStart(2, '0');
+  const day = String(d.getDate()).padStart(2, '0');
+  return `${year}-${month}-${day}`;
+};
+
+/**
+ * Returns the user's current local calendar date in YYYY-MM-DD format
+ * for <input type="date" max={...} /> and future-date validation.
+ */
+export const getLocalTodayDateString = () => formatDateToYMD(new Date());
+
+/**
+ * Returns a Date representing 23:59:59.999 of today in the user's local timezone
+ * so today's date is always selectable while all future dates are disabled.
+ */
+export const getLocalEndOfToday = () => {
+  const end = new Date();
+  end.setHours(23, 59, 59, 999);
+  return end;
+};
+
+/**
+ * Parses YYYY-MM-DD or DD/MM/YYYY text into a local Date at 00:00:00, or null if incomplete/invalid.
+ */
+export const parseReportDateInput = (rawText) => {
+  if (!rawText || typeof rawText !== 'string') return null;
+  const trimmed = rawText.trim();
+  let y;
+  let m;
+  let d;
+
+  const isoMatch = trimmed.match(/^(\d{4})-(\d{2})-(\d{2})$/);
+  const dmyMatch = trimmed.match(/^(\d{2})\/(\d{2})\/(\d{4})$/);
+  if (isoMatch) {
+    y = Number(isoMatch[1]);
+    m = Number(isoMatch[2]);
+    d = Number(isoMatch[3]);
+  } else if (dmyMatch) {
+    d = Number(dmyMatch[1]);
+    m = Number(dmyMatch[2]);
+    y = Number(dmyMatch[3]);
+  } else {
+    return null;
+  }
+
+  const parsed = new Date(y, m - 1, d, 0, 0, 0, 0);
+  if (parsed.getFullYear() !== y || parsed.getMonth() + 1 !== m || parsed.getDate() !== d) {
+    return null;
+  }
+  return parsed;
+};
+
+/**
+ * Returns true when a YYYY-MM-DD date string or Date object is strictly after today's local date.
+ */
+export const isFutureDateString = (dateVal) => {
+  if (!dateVal) return false;
+  if (dateVal instanceof Date) {
+    if (isNaN(dateVal.getTime())) return false;
+    return formatDateToYMD(dateVal) > getLocalTodayDateString();
+  }
+  if (typeof dateVal !== 'string') return false;
+  const trimmed = dateVal.trim();
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(trimmed)) return false;
+  return trimmed > getLocalTodayDateString();
+};
 

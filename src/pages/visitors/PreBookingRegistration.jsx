@@ -19,7 +19,9 @@ import {
   Mail, 
   Building, 
   FileText,
-  MapPin
+  MapPin,
+  Share2,
+  X
 } from 'lucide-react';
 
 import { getHostStringList } from '../../utils/hostUtils';
@@ -28,8 +30,15 @@ const PreBookingRegistration = () => {
   const { user } = useAuth();
   const { addNotification } = useNotification();
 
-  const _rawUrl = import.meta.env.VITE_API_URL || 'https://zone-monitor.onrender.com';
+  const _rawUrl = import.meta.env.VITE_API_URL || (window.location.hostname === 'localhost' ? 'http://localhost:5000' : 'https://zone-monitor-jcym.onrender.com');
   const API_BASE = _rawUrl.replace(/\/api\/?$/, '') + '/api';
+
+  const PUBLIC_FRONTEND_URL = (
+    import.meta.env.VITE_FRONTEND_URL ||
+    (!/^https?:\/\/(localhost|127\.0\.0\.1)(:\d+)?$/i.test(window.location.origin)
+      ? window.location.origin
+      : 'https://zone-monitor.vercel.app')
+  ).replace(/\/+$/, '');
 
   const getHeaders = (isJson = true) => {
     const token = user?.token || localStorage.getItem('token');
@@ -75,9 +84,15 @@ const PreBookingRegistration = () => {
   const [searchTerm, setSearchTerm] = useState('');
   const [statusFilter, setStatusFilter] = useState('All');
 
-  // Selected Invitation Modal
+  // Selected Invitation Send/Share Modal & Per-Row Locks
   const [selectedInv, setSelectedInv] = useState(null);
+  const [shareLink, setShareLink] = useState('');
   const [isModalOpen, setIsModalOpen] = useState(false);
+  const [modalSending, setModalSending] = useState(false);
+  const [modalError, setModalError] = useState('');
+  const [modalSuccess, setModalSuccess] = useState('');
+  const [modalCopied, setModalCopied] = useState(false);
+  const [rowLoadingId, setRowLoadingId] = useState(null);
 
   const [hosts, setHosts] = useState(getHostStringList([]));
 
@@ -91,6 +106,9 @@ const PreBookingRegistration = () => {
         const data = await response.json();
         const list = Array.isArray(data) ? data : (data && Array.isArray(data.invitations) ? data.invitations : []);
         setInvitations(list);
+      } else {
+        const errData = await response.json().catch(() => ({}));
+        addNotification('Error', errData.message || 'Failed to load invitations.', 'error');
       }
     } catch (err) {
       console.error(err);
@@ -177,52 +195,190 @@ const PreBookingRegistration = () => {
         })
       });
 
-      const data = await response.json();
+      const data = await response.json().catch(() => ({}));
       if (response.ok && (data.success || data.invitation)) {
         if (sendEmailNow && data.emailSent === false) {
-          alert("Invitation link generated, but the email delivery failed. You can copy and share the generated link below.");
+          addNotification(
+            'Link Generated (Email Failed)',
+            data.emailError
+              ? `Invitation link created, but email failed: ${data.emailError}`
+              : 'Invitation link created, but email delivery failed. Please copy and share the link below.',
+            'warning'
+          );
         } else if (sendEmailNow) {
-          alert("Invitation email sent successfully!");
+          addNotification('Invitation Sent', `Invitation email sent successfully to ${formData.email}.`, 'success');
         } else {
-          alert("Invitation link generated successfully!");
+          addNotification('Link Generated', 'Secure registration link generated successfully.', 'success');
         }
-        const generatedLinkVal = data.registrationLink || (data.invitation && data.invitation.token ? `${process.env.FRONTEND_URL || 'https://zone-monitor.vercel.app'}/pre-register?token=${data.invitation.token}` : '');
+        const fallbackToken = data.invitation?.token || '';
+        const generatedLinkVal = data.registrationLink || (fallbackToken ? `${PUBLIC_FRONTEND_URL}/pre-register?token=${fallbackToken}` : '');
         setGeneratedLink(generatedLinkVal);
         fetchInvitations();
       } else {
         addNotification('Error', data.message || 'Failed to generate invitation.', 'error');
-        alert(data.message || "Failed to create invitation");
       }
     } catch (err) {
       addNotification('Error', 'Network error generating invitation.', 'error');
       console.error("Invitation error:", err);
-      alert("Failed to create invitation");
     } finally {
       setLoading(false);
     }
   };
 
-  const handleCopyLink = (linkToCopy) => {
+  const handleCopyLink = async (linkToCopy, fromModal = false) => {
     const targetLink = linkToCopy || generatedLink;
-    if (!targetLink) return;
-    navigator.clipboard.writeText(targetLink);
-    setCopied(true);
-    addNotification('Copied', 'Registration link copied to clipboard!', 'success');
-    setTimeout(() => setCopied(false), 3000);
+    if (!targetLink) {
+      addNotification('Copy Failed', 'No registration link available to copy.', 'error');
+      return;
+    }
+    try {
+      if (navigator.clipboard && window.isSecureContext) {
+        await navigator.clipboard.writeText(targetLink);
+      } else {
+        const textarea = document.createElement('textarea');
+        textarea.value = targetLink;
+        textarea.style.position = 'fixed';
+        textarea.style.opacity = '0';
+        document.body.appendChild(textarea);
+        textarea.focus();
+        textarea.select();
+        const ok = document.execCommand('copy');
+        document.body.removeChild(textarea);
+        if (!ok) throw new Error('Clipboard copy failed');
+      }
+      if (fromModal) {
+        setModalCopied(true);
+        setModalSuccess('Registration link copied to clipboard.');
+        setModalError('');
+        setTimeout(() => setModalCopied(false), 3000);
+      } else {
+        setCopied(true);
+        setTimeout(() => setCopied(false), 3000);
+      }
+      addNotification('Copied', 'Registration link copied to clipboard!', 'success');
+    } catch (err) {
+      console.error('Copy link error:', err);
+      addNotification('Copy Failed', 'Unable to copy registration link. Please copy it manually.', 'error');
+    }
+  };
+
+  const buildFallbackRegistrationLink = (inv) =>
+    inv?.token ? `${PUBLIC_FRONTEND_URL}/pre-register?token=${inv.token}` : '';
+
+  const handleOpenSendShareModal = async (inv) => {
+    if (!inv?._id || rowLoadingId === inv._id) return;
+    setRowLoadingId(inv._id);
+    setModalError('');
+    setModalSuccess('');
+    setModalCopied(false);
+
+    try {
+      const response = await fetch(`${API_BASE}/invitations/${inv._id}`, {
+        headers: getHeaders(false),
+        cache: 'no-store'
+      });
+      const data = await response.json().catch(() => ({}));
+
+      if (response.ok && data.invitation) {
+        const freshInv = data.invitation;
+        setSelectedInv(freshInv);
+        setShareLink(data.registrationLink || buildFallbackRegistrationLink(freshInv));
+        setIsModalOpen(true);
+        return;
+      }
+
+      // Fallback if backend has not yet deployed GET /api/invitations/:id
+      if (response.status === 404 && /api route not found/i.test(String(data.message || ''))) {
+        let fallbackInv = inv;
+        try {
+          const listRes = await fetch(`${API_BASE}/invitations/list?status=All`, {
+            headers: getHeaders(false),
+            cache: 'no-store'
+          });
+          if (listRes.ok) {
+            const listData = await listRes.json().catch(() => []);
+            const items = Array.isArray(listData) ? listData : (Array.isArray(listData?.invitations) ? listData.invitations : []);
+            const matched = items.find((item) => String(item._id) === String(inv._id));
+            if (matched) fallbackInv = matched;
+          }
+        } catch (e) {}
+
+        setSelectedInv(fallbackInv);
+        setShareLink(buildFallbackRegistrationLink(fallbackInv));
+        setIsModalOpen(true);
+        return;
+      }
+
+      addNotification('Error', data.message || 'Unable to load invitation details from server.', 'error');
+    } catch (err) {
+      console.error('Fetch invitation details error:', err);
+      addNotification('Network Error', 'Failed to load invitation details. Please try again.', 'error');
+    } finally {
+      setRowLoadingId(null);
+    }
   };
 
   const handleResend = async (id) => {
+    if (!id || modalSending || rowLoadingId === id) return;
+    setModalSending(true);
+    setRowLoadingId(id);
+    setModalError('');
+    setModalSuccess('');
+
     try {
       const response = await fetch(`${API_BASE}/invitations/${id}/resend`, {
         method: 'POST',
         headers: getHeaders(false)
       });
-      if (response.ok) {
-        addNotification('Success', 'Invitation email resent successfully.', 'success');
-        fetchInvitations();
+      const data = await response.json().catch(() => ({}));
+
+      if (response.ok && data.success && data.emailSent !== false) {
+        const msg = data.message || 'Invitation email sent successfully.';
+        setModalSuccess(msg);
+        if (data.invitation) setSelectedInv(data.invitation);
+        if (data.registrationLink) setShareLink(data.registrationLink);
+        addNotification('Invitation Sent', msg, 'success');
+        await fetchInvitations();
+      } else {
+        const errMsg = data.message || 'Failed to send invitation email.';
+        setModalError(errMsg);
+        if (data.invitation) setSelectedInv(data.invitation);
+        if (data.registrationLink) setShareLink(data.registrationLink);
+        addNotification('Send Failed', errMsg, 'error');
       }
     } catch (e) {
-      console.error(e);
+      console.error('Send invitation error:', e);
+      const errMsg = 'Network error while sending invitation email.';
+      setModalError(errMsg);
+      addNotification('Send Failed', errMsg, 'error');
+    } finally {
+      setModalSending(false);
+      setRowLoadingId(null);
+    }
+  };
+
+  const handleNativeShare = async () => {
+    if (!selectedInv || !shareLink) return;
+    if (typeof navigator === 'undefined' || typeof navigator.share !== 'function') {
+      addNotification('Share Unavailable', 'Native sharing is not supported on this browser. Please copy the link instead.', 'info');
+      return;
+    }
+
+    try {
+      await navigator.share({
+        title: `Visitor Pre-Booking Registration - ${selectedInv.companyName || 'FIC VMS'}`,
+        text: `Hello ${selectedInv.visitorName || 'Visitor'}, please complete your visitor registration for ${selectedInv.visitDate || 'your upcoming visit'}:`,
+        url: shareLink
+      });
+      setModalSuccess('Invitation link shared successfully.');
+      setModalError('');
+      addNotification('Shared', 'Invitation link shared successfully.', 'success');
+    } catch (err) {
+      if (err?.name === 'AbortError') return;
+      console.error('Native share error:', err);
+      const errMsg = 'Unable to share link via device share sheet.';
+      setModalError(errMsg);
+      addNotification('Share Failed', errMsg, 'error');
     }
   };
 
@@ -249,35 +405,73 @@ const PreBookingRegistration = () => {
     }
   };
 
-  const handleRegenerate = async (id) => {
+  const handleRegenerate = async (id, fromModal = false) => {
+    if (!id || rowLoadingId === id || modalSending) return;
+    setRowLoadingId(id);
+    if (fromModal) {
+      setModalSending(true);
+      setModalError('');
+      setModalSuccess('');
+    }
     try {
       const response = await fetch(`${API_BASE}/invitations/${id}/regenerate`, {
         method: 'POST',
         headers: getHeaders(false)
       });
-      if (response.ok) {
-        const data = await response.json();
-        addNotification('Regenerated', 'New registration token generated and email resent.', 'success');
-        if (data.registrationLink) setGeneratedLink(data.registrationLink);
-        fetchInvitations();
+      const data = await response.json().catch(() => ({}));
+      if (response.ok && data.success) {
+        if (data.registrationLink) {
+          setGeneratedLink(data.registrationLink);
+          if (fromModal) setShareLink(data.registrationLink);
+        }
+        if (fromModal && data.invitation) setSelectedInv(data.invitation);
+
+        if (data.emailSent) {
+          const msg = data.message || 'New registration link generated and emailed.';
+          if (fromModal) setModalSuccess(msg);
+          addNotification('Regenerated', msg, 'success');
+        } else {
+          const warnMsg = data.message || 'New link generated, but email delivery failed. You can copy or share it manually.';
+          if (fromModal) setModalError(warnMsg);
+          addNotification('Link Regenerated (Email Failed)', warnMsg, 'warning');
+        }
+        await fetchInvitations();
+      } else {
+        const errMsg = data.message || 'Failed to regenerate registration link.';
+        if (fromModal) setModalError(errMsg);
+        addNotification('Regenerate Failed', errMsg, 'error');
       }
     } catch (err) {
       console.error(err);
+      const errMsg = 'Network error while regenerating registration link.';
+      if (fromModal) setModalError(errMsg);
+      addNotification('Regenerate Failed', errMsg, 'error');
+    } finally {
+      setRowLoadingId(null);
+      if (fromModal) setModalSending(false);
     }
   };
 
   const handleCancelInv = async (id) => {
+    if (!id || rowLoadingId === id) return;
+    setRowLoadingId(id);
     try {
       const response = await fetch(`${API_BASE}/invitations/${id}/cancel`, {
         method: 'POST',
         headers: getHeaders(false)
       });
+      const data = await response.json().catch(() => ({}));
       if (response.ok) {
-        addNotification('Cancelled', 'Invitation link has been cancelled.', 'info');
+        addNotification('Cancelled', data.message || 'Invitation link has been cancelled.', 'info');
         fetchInvitations();
+      } else {
+        addNotification('Error', data.message || 'Failed to cancel invitation.', 'error');
       }
     } catch (err) {
       console.error(err);
+      addNotification('Error', 'Network error while cancelling invitation.', 'error');
+    } finally {
+      setRowLoadingId(null);
     }
   };
 
@@ -600,7 +794,7 @@ const PreBookingRegistration = () => {
                     <div className="flex items-center justify-end gap-1.5">
                       <button
                         onClick={() => {
-                          const link = `${window.location.origin}/pre-register?token=${inv.token}`;
+                          const link = buildFallbackRegistrationLink(inv);
                           handleCopyLink(link);
                         }}
                         className="p-1.5 text-slate-500 hover:text-indigo-600 hover:bg-indigo-50 rounded-lg transition-colors"
@@ -612,24 +806,35 @@ const PreBookingRegistration = () => {
                       {!inv.used && !inv.cancelled && (
                         <>
                           <button
-                            onClick={() => handleResend(inv._id)}
-                            className="p-1.5 text-slate-500 hover:text-blue-600 hover:bg-blue-50 rounded-lg transition-colors"
-                            title="Resend Invitation Email"
+                            type="button"
+                            disabled={rowLoadingId === inv._id}
+                            onClick={() => handleOpenSendShareModal(inv)}
+                            className="p-1.5 text-slate-500 hover:text-blue-600 hover:bg-blue-50 rounded-lg transition-colors disabled:opacity-50 disabled:cursor-not-allowed cursor-pointer"
+                            title="Send / Share Invitation"
+                            aria-label={`Send or share invitation for ${inv.visitorName}`}
                           >
-                            <Send size={16} />
+                            {rowLoadingId === inv._id ? (
+                              <Loader2 size={16} className="animate-spin text-blue-600" />
+                            ) : (
+                              <Send size={16} />
+                            )}
                           </button>
 
                           <button
+                            type="button"
+                            disabled={rowLoadingId === inv._id}
                             onClick={() => handleRegenerate(inv._id)}
-                            className="p-1.5 text-slate-500 hover:text-amber-600 hover:bg-amber-50 rounded-lg transition-colors"
+                            className="p-1.5 text-slate-500 hover:text-amber-600 hover:bg-amber-50 rounded-lg transition-colors disabled:opacity-50 disabled:cursor-not-allowed cursor-pointer"
                             title="Regenerate Token & Link"
                           >
                             <RefreshCw size={16} />
                           </button>
 
                           <button
+                            type="button"
+                            disabled={rowLoadingId === inv._id}
                             onClick={() => handleCancelInv(inv._id)}
-                            className="p-1.5 text-slate-500 hover:text-red-600 hover:bg-red-50 rounded-lg transition-colors"
+                            className="p-1.5 text-slate-500 hover:text-red-600 hover:bg-red-50 rounded-lg transition-colors disabled:opacity-50 disabled:cursor-not-allowed cursor-pointer"
                             title="Cancel Invitation"
                           >
                             <XCircle size={16} />
@@ -652,6 +857,160 @@ const PreBookingRegistration = () => {
           </table>
         </div>
       </div>
+
+      {/* Send / Share Invitation Modal */}
+      {isModalOpen && selectedInv && (
+        <div
+          className="fixed inset-0 z-50 bg-slate-900/50 backdrop-blur-sm flex items-center justify-center p-4"
+          onClick={() => {
+            if (!modalSending) setIsModalOpen(false);
+          }}
+        >
+          <div
+            className="bg-white rounded-2xl shadow-xl border border-slate-200 max-w-lg w-full overflow-hidden animate-in fade-in zoom-in-95 duration-200"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div className="px-6 py-4 border-b border-slate-100 flex items-center justify-between bg-slate-50">
+              <div className="flex items-center gap-2.5">
+                <div className="w-9 h-9 rounded-full bg-indigo-100 text-indigo-700 flex items-center justify-center">
+                  <Send size={18} />
+                </div>
+                <div>
+                  <h3 className="text-base font-bold text-slate-900">Send / Share Invitation</h3>
+                  <p className="text-xs text-slate-500">Dispatch email or share the registration link</p>
+                </div>
+              </div>
+              <button
+                type="button"
+                disabled={modalSending}
+                onClick={() => setIsModalOpen(false)}
+                className="p-1.5 rounded-lg text-slate-400 hover:text-slate-600 hover:bg-slate-200/60 transition-colors disabled:opacity-50"
+                aria-label="Close modal"
+              >
+                <X size={18} />
+              </button>
+            </div>
+
+            <div className="p-6 space-y-5 text-sm">
+              <div className="bg-slate-50 border border-slate-200 rounded-xl p-4 space-y-2 text-xs">
+                <div className="flex justify-between gap-4">
+                  <span className="text-slate-500 font-semibold">Visitor Name</span>
+                  <span className="text-slate-900 font-bold text-right">{selectedInv.visitorName || 'Valued Visitor'}</span>
+                </div>
+                <div className="flex justify-between gap-4">
+                  <span className="text-slate-500 font-semibold">Email Address</span>
+                  <span className="text-slate-900 font-semibold text-right break-all">{selectedInv.email || '-'}</span>
+                </div>
+                <div className="flex justify-between gap-4">
+                  <span className="text-slate-500 font-semibold">Visit Schedule</span>
+                  <span className="text-slate-900 font-medium text-right">
+                    {selectedInv.visitDate || '-'} {selectedInv.visitTime ? `(${selectedInv.visitTime})` : ''}
+                  </span>
+                </div>
+                <div className="flex justify-between gap-4">
+                  <span className="text-slate-500 font-semibold">Branch</span>
+                  <span className="text-slate-900 font-medium text-right">{selectedInv.branch || '-'}</span>
+                </div>
+                <div className="flex justify-between gap-4 items-center">
+                  <span className="text-slate-500 font-semibold">Status</span>
+                  <span>{getStatusBadge(selectedInv.status)}</span>
+                </div>
+                <div className="flex justify-between gap-4">
+                  <span className="text-slate-500 font-semibold">Expires</span>
+                  <span className="text-slate-700 font-medium text-right">
+                    {selectedInv.expiresAt ? new Date(selectedInv.expiresAt).toLocaleString() : '-'}
+                  </span>
+                </div>
+              </div>
+
+              {selectedInv.expiresAt && new Date() > new Date(selectedInv.expiresAt) && (
+                <div className="p-3 rounded-lg bg-amber-50 border border-amber-200 text-amber-900 text-xs flex items-center justify-between gap-3">
+                  <span>This invitation link has expired. Regenerate a fresh 48-hour link to send.</span>
+                  <button
+                    type="button"
+                    disabled={modalSending}
+                    onClick={() => handleRegenerate(selectedInv._id, true)}
+                    className="px-3 py-1.5 bg-amber-600 hover:bg-amber-700 text-white font-bold rounded-lg whitespace-nowrap disabled:opacity-50 cursor-pointer"
+                  >
+                    Regenerate & Send
+                  </button>
+                </div>
+              )}
+
+              <div>
+                <label className="block text-xs font-bold uppercase tracking-wider text-slate-600 mb-1.5">
+                  Visitor Registration Link
+                </label>
+                <div className="flex gap-2">
+                  <input
+                    type="text"
+                    readOnly
+                    value={shareLink}
+                    className="flex-1 px-3 py-2 border border-slate-200 rounded-lg text-xs font-mono bg-slate-50 text-slate-800"
+                  />
+                  <button
+                    type="button"
+                    onClick={() => handleCopyLink(shareLink, true)}
+                    className="px-3.5 py-2 bg-slate-800 hover:bg-slate-900 text-white rounded-lg text-xs font-bold flex items-center gap-1.5 whitespace-nowrap cursor-pointer"
+                  >
+                    <Copy size={14} />
+                    <span>{modalCopied ? 'Copied!' : 'Copy'}</span>
+                  </button>
+                </div>
+              </div>
+
+              {modalError && (
+                <div className="p-3 rounded-lg bg-red-50 border border-red-200 text-red-700 text-xs font-medium">
+                  {modalError}
+                </div>
+              )}
+
+              {modalSuccess && (
+                <div className="p-3 rounded-lg bg-emerald-50 border border-emerald-200 text-emerald-800 text-xs font-medium">
+                  {modalSuccess}
+                </div>
+              )}
+
+              <div className="flex flex-wrap items-center justify-end gap-2.5 pt-2 border-t border-slate-100">
+                {typeof navigator !== 'undefined' && typeof navigator.share === 'function' && (
+                  <button
+                    type="button"
+                    disabled={modalSending || !shareLink}
+                    onClick={handleNativeShare}
+                    className="px-4 py-2.5 bg-slate-100 hover:bg-slate-200 text-slate-800 rounded-lg text-xs font-bold flex items-center gap-2 transition-colors disabled:opacity-50 cursor-pointer"
+                  >
+                    <Share2 size={15} />
+                    <span>Share</span>
+                  </button>
+                )}
+
+                <button
+                  type="button"
+                  disabled={
+                    modalSending ||
+                    !selectedInv.email ||
+                    (selectedInv.expiresAt && new Date() > new Date(selectedInv.expiresAt))
+                  }
+                  onClick={() => handleResend(selectedInv._id)}
+                  className="px-5 py-2.5 bg-indigo-600 hover:bg-indigo-700 text-white rounded-lg text-xs font-bold flex items-center gap-2 shadow-sm transition-colors disabled:opacity-50 disabled:cursor-not-allowed cursor-pointer"
+                >
+                  {modalSending ? (
+                    <>
+                      <Loader2 size={15} className="animate-spin" />
+                      <span>Sending Email...</span>
+                    </>
+                  ) : (
+                    <>
+                      <Mail size={15} />
+                      <span>Send Invitation Email</span>
+                    </>
+                  )}
+                </button>
+              </div>
+            </div>
+          </div>
+        </div>
+      )}
     </div>
   );
 };

@@ -5,7 +5,8 @@ import { useBlacklist } from '../../context/BlacklistContext';
 import { Download, FileText, FileSpreadsheet, ShieldCheck, Map, Building2, Users, Clock, X } from 'lucide-react';
 import { useAuth } from '../../context/AuthContext';
 import { calculateTimeSpent } from '../../utils/timeUtils';
-import { formatDisplayTime } from '../../utils/dateUtils';
+import { formatDisplayTime, formatDateToYMD, isFutureDateString } from '../../utils/dateUtils';
+import ReportDatePicker from '../../components/reports/ReportDatePicker';
 
 const ReportsDashboard = () => {
   const { allVisitors } = useVisitors();
@@ -22,10 +23,11 @@ const ReportsDashboard = () => {
     : safeAll.filter(v => !v.isPreBooking && v.registrationType !== 'Pre-Booking');
 
   const [dateFilter, setDateFilter] = useState('');
+  const [dateError, setDateError] = useState('');
   const [activeTab, setActiveTab] = useState('visitor');
 
-  const filteredVisitors = dateFilter
-    ? baseFilteredVisitors.filter(v => v.visitDate === dateFilter)
+  const filteredVisitors = dateFilter && !isFutureDateString(dateFilter)
+    ? baseFilteredVisitors.filter(v => formatDateToYMD(v.visitDate) === dateFilter)
     : baseFilteredVisitors;
 
 
@@ -178,14 +180,21 @@ const ReportsDashboard = () => {
           <h1 className="text-2xl font-bold text-gray-900">System Reports</h1>
           <p className="text-gray-500 mt-1 print:hidden">Generate and export data across all modules.</p>
         </div>
-        <div className="flex items-center space-x-3 print:hidden">
-          <input 
-            type="date"
-            value={dateFilter}
-            onChange={(e) => setDateFilter(e.target.value)}
-            className="px-4 py-2 border border-gray-200 rounded-lg text-sm text-gray-700 focus:outline-none focus:ring-2 focus:ring-[var(--color-brand-indigo)] focus:border-transparent bg-white shadow-sm"
-            title="Filter by Date"
-          />
+        <div className="flex items-start space-x-3 print:hidden">
+          <div className="flex flex-col">
+            <ReportDatePicker
+              value={dateFilter}
+              onChange={setDateFilter}
+              error={dateError}
+              onError={setDateError}
+              className="shadow-sm"
+            />
+            {dateError && (
+              <span className="text-[11px] font-semibold text-red-600 mt-1" role="alert">
+                {dateError}
+              </span>
+            )}
+          </div>
           <button 
             onClick={() => exportExcel(activeTab === 'security' ? [
               { "Total Visitors": totalVisitors, "Approved": approvedVisitors, "Rejected": rejectedVisitors, "Inside": insideVisitors, "Checked Out": checkedOutVisitors }

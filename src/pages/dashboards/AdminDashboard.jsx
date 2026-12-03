@@ -8,7 +8,9 @@ import { calculateTimeSpent } from '../../utils/timeUtils';
 import TodaysVisitorsCard from '../../components/dashboard/TodaysVisitorsCard';
 import VisitorStatusSummaryCard from '../../components/dashboard/VisitorStatusSummaryCard';
 import SubscriptionCountdown from '../../components/subscription/SubscriptionCountdown';
+import PendingApprovalsSection from '../../components/dashboard/PendingApprovalsSection';
 import { formatDisplayTime, formatDisplayDate } from '../../utils/dateUtils';
+import { isPendingApproval } from '../../utils/approvalUtils';
 
 import { useNavigate } from 'react-router-dom';
 import { getDistinctBranches, isBranchMatch, normalizeBranchName } from '../../utils/branchUtils';
@@ -30,10 +32,17 @@ const DashboardCard = ({ title, value, icon: Icon, colorClass, onClick }) => (
 
 const AdminDashboard = () => {
   const navigate = useNavigate();
-  const { visitors, updateVisitorStatus } = useVisitors();
+  const { visitors, updateVisitorStatus, refreshVisitors } = useVisitors();
   const { branches } = useBranch();
   const { zones } = useZones();
   const { user: currentUser, hasApprovalPermission } = useAuth();
+  const [processingIds, setProcessingIds] = React.useState({});
+
+  React.useEffect(() => {
+    if (typeof refreshVisitors === 'function') {
+      refreshVisitors();
+    }
+  }, []);
 
   const safeVisitors = Array.isArray(visitors) ? visitors : [];
   const safeBranches = Array.isArray(branches) ? branches : [];
@@ -77,9 +86,25 @@ const AdminDashboard = () => {
   
   const totalDirectVisits = directVisitors.length;
   const totalPreBookings = preBookedVisitors.length;
+  const pendingApprovalsList = safeVisitors.filter(isPendingApproval);
   const insideVisitors = safeVisitors.filter(v => ['Inside', 'Checked In', 'CHECKED_IN'].includes(v.status));
-  const pendingApprovals = safeVisitors.filter(v => ['PENDING', 'PENDING APPROVAL', 'Pending', 'Pending Approval'].includes(v.status)).length;
+  const pendingApprovals = pendingApprovalsList.length;
   const blockedVisitors = safeVisitors.filter(v => ['Rejected', 'REJECTED', 'Blocked'].includes(v.status)).length;
+
+  const handleApprovalAction = async (visitor, status, extra = {}) => {
+    const itemId = String(visitor._id || visitor.id);
+    if (processingIds[itemId]) return;
+    setProcessingIds((prev) => ({ ...prev, [itemId]: status }));
+    try {
+      await updateVisitorStatus(itemId, status, extra);
+    } finally {
+      setProcessingIds((prev) => {
+        const next = { ...prev };
+        delete next[itemId];
+        return next;
+      });
+    }
+  };
 
   // Distinct branches discovered from settings and visitor data
   const chartBranches = getDistinctBranches(safeBranches, safeVisitors);
@@ -194,53 +219,19 @@ const AdminDashboard = () => {
         </div>
       )}
 
-      {pendingApprovals > 0 && hasApprovalPermission && (
-        <div className="bg-orange-50 border border-orange-200 rounded-xl p-6 shadow-sm mb-6">
-          <div className="flex items-center gap-3 mb-4">
-            <Clock className="text-orange-600" size={24} />
-            <h2 className="text-lg font-bold text-orange-900">Action Required: Pending Approvals ({pendingApprovals})</h2>
-          </div>
-          <div className="overflow-x-auto pb-2">
-            <table className="w-full text-left bg-white rounded-lg overflow-hidden shadow-sm min-w-max">
-              <thead className="bg-orange-100/50">
-                <tr className="text-orange-800 text-xs uppercase tracking-wider">
-                  <th className="px-4 py-3 font-semibold">Visitor</th>
-                  <th className="px-4 py-3 font-semibold">Host</th>
-                  <th className="px-4 py-3 font-semibold">Purpose</th>
-                  <th className="px-4 py-3 font-semibold text-right">Actions</th>
-                </tr>
-              </thead>
-              <tbody className="divide-y divide-orange-100">
-                {safeVisitors.filter(v => v.status?.toUpperCase() === 'PENDING').map(v => (
-                  <tr key={v._id || v.id}>
-                    <td className="px-4 py-3 font-medium text-gray-900">{v.visitorName}</td>
-                    <td className="px-4 py-3 text-sm text-gray-600">{v.hostName}</td>
-                    <td className="px-4 py-3 text-sm text-gray-600">{v.purpose}</td>
-                    <td className="px-4 py-3 text-right">
-                      <button 
-                        onClick={() => updateVisitorStatus(v._id || v.id, 'Approved', { approvedBy: currentUser?.name })}
-                        className="px-3 py-1.5 bg-green-600 text-white text-xs font-bold rounded-lg hover:bg-green-700 mr-2"
-                      >
-                        Approve
-                      </button>
-                      <button 
-                        onClick={() => {
-                          const reason = window.prompt("Reason for rejection:");
-                          if (reason !== null) {
-                            updateVisitorStatus(v._id || v.id, 'Rejected', { approvedBy: currentUser?.name, remarks: reason });
-                          }
-                        }}
-                        className="px-3 py-1.5 bg-red-600 text-white text-xs font-bold rounded-lg hover:bg-red-700"
-                      >
-                        Reject
-                      </button>
-                    </td>
-                  </tr>
-                ))}
-              </tbody>
-            </table>
-          </div>
-        </div>
+      {hasApprovalPermission && (
+        <PendingApprovalsSection
+          pendingList={pendingApprovalsList}
+          processingIds={processingIds}
+          showBranchColumn={false}
+          onApprove={(v) => handleApprovalAction(v, 'Approved', { approvedBy: currentUser?.name })}
+          onReject={(v) => {
+            const reason = window.prompt("Reason for rejection:");
+            if (reason !== null) {
+              handleApprovalAction(v, 'Rejected', { approvedBy: currentUser?.name, remarks: reason });
+            }
+          }}
+        />
       )}
 
       <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-6 gap-4">

@@ -3,6 +3,7 @@ import { useBranch } from './BranchContext';
 import { useNotification } from './NotificationContext';
 import { useAuth } from './AuthContext';
 import { isBranchMatch } from '../utils/branchUtils';
+import { normalizeRecordStatus } from '../utils/approvalUtils';
 
 const VisitorContext = createContext(null);
 const rawBase = (import.meta.env.VITE_API_URL || (window.location.hostname === 'localhost' ? 'http://localhost:5000' : 'https://zone-monitor.onrender.com')).replace(/\/api\/?$/, '');
@@ -36,6 +37,17 @@ export const VisitorProvider = ({ children }) => {
   const [loading, setLoading] = useState(true);
   const [networkIp, setNetworkIp] = useState(window.location.hostname);
   const allVisitorsRef = React.useRef([]);
+  const fetchSeqRef = React.useRef(0);
+  const mutationSeqRef = React.useRef(0);
+  const inFlightStatusUpdatesRef = React.useRef(new Set());
+
+  const applyVisitorsState = (updater) => {
+    setVisitors((prev) => {
+      const next = typeof updater === 'function' ? updater(prev) : updater;
+      allVisitorsRef.current = next;
+      return next;
+    });
+  };
 
   useEffect(() => {
     // Fetch network IP for mobile QR code scanning
@@ -66,6 +78,7 @@ export const VisitorProvider = ({ children }) => {
       allVisitorsRef.current = [];
       currentCompanyRef.current = currentUser.companyId;
     }
+    const requestSeq = ++fetchSeqRef.current;
     try {
       let queryBranch = currentUser?.branch;
       if (['Super Admin', 'MD', 'Senior HR', 'SaaS Super Admin', 'Admin', 'Branch Admin', 'HR', 'Security', 'Receptionist'].includes(currentUser?.role)) {
@@ -129,18 +142,18 @@ export const VisitorProvider = ({ children }) => {
       }
 
       const safePBData = Array.isArray(preBookingsData) ? preBookingsData : [];
-      const safeVData = Array.isArray(visitorsData) ? visitorsData : [];
+      const safeVData = (Array.isArray(visitorsData) ? visitorsData : [])
+        .filter(Boolean)
+        .map(v => ({
+          ...v,
+          status: normalizeRecordStatus(v.status, v.approvalStatus)
+        }));
       const safeInvData = Array.isArray(invitationsData) ? invitationsData : [];
 
       // Normalize pre-bookings to match visitor schema for the Dashboard UI
       const normalizedPreBookings = safePBData.map(pb => {
         if (!pb) return null;
-        // Dashboard uses v.status === 'Pending', but prebookings use 'Pending Approval' or 'PENDING'
-        const rawStatus = pb.status || '';
-        let normalizedStatus = rawStatus;
-        if (rawStatus.toUpperCase() === 'PENDING APPROVAL' || rawStatus.toUpperCase() === 'PENDING') {
-          normalizedStatus = 'Pending';
-        }
+        const normalizedStatus = normalizeRecordStatus(pb.status, pb.approvalStatus);
 
         return {
           ...pb,
@@ -175,7 +188,7 @@ export const VisitorProvider = ({ children }) => {
           hostName: inv.hostEmployee || 'Pre-Booking Registration',
           hostEmployee: inv.hostEmployee || 'Pre-Booking Registration',
           visitDate: inv.visitDate || (inv.createdAt ? new Date(inv.createdAt).toISOString().split('T')[0] : new Date().toISOString().split('T')[0]),
-          status: inv.status === 'Invitation Sent' || inv.status === 'Pending Invitation' || inv.status === 'Registration Pending' ? 'Pending' : (inv.status || 'Pending'),
+          status: inv.status || 'Invitation Sent',
           isInvitation: true
         }));
 
@@ -184,13 +197,36 @@ export const VisitorProvider = ({ children }) => {
         (a, b) => new Date(b.visitDate || b.createdAt || b.date || 0) - new Date(a.visitDate || a.createdAt || a.date || 0)
       );
 
-      // Deduplicate strictly by unique Document ID
+      // Deduplicate by unique Document ID and unique visitId/visitorId (preferring non-pending/latest state)
+      const statusPriority = (item) => {
+        const s = String(item?.status || '').toUpperCase();
+        if (['EXITED', 'CHECKED OUT', 'CHECKED_OUT', 'COMPLETED'].includes(s)) return 4;
+        if (['INSIDE', 'CHECKED IN', 'CHECKED_IN'].includes(s)) return 3;
+        if (['APPROVED', 'REJECTED'].includes(s)) return 2;
+        if (['PENDING', 'PENDING APPROVAL'].includes(s)) return 1;
+        return 0;
+      };
+
       const seenIds = new Set();
+      const byVisitCode = new Map();
       const mergedData = [];
 
       for (const item of allCombined) {
         const idKey = String(item._id || item.id || '');
         if (idKey && seenIds.has(idKey)) continue;
+
+        const visitCode = String(item.visitId || item.visitorId || '').trim().toUpperCase();
+        if (visitCode && !item.isInvitation) {
+          const existingIdx = byVisitCode.get(visitCode);
+          if (existingIdx !== undefined) {
+            if (statusPriority(item) > statusPriority(mergedData[existingIdx])) {
+              mergedData[existingIdx] = item;
+            }
+            if (idKey) seenIds.add(idKey);
+            continue;
+          }
+          byVisitCode.set(visitCode, mergedData.length);
+        }
 
         if (idKey) seenIds.add(idKey);
         mergedData.push(item);
@@ -216,6 +252,11 @@ export const VisitorProvider = ({ children }) => {
         }
       }
 
+      // Discard stale polling responses if a newer fetch or mutation occurred
+      if (requestSeq < fetchSeqRef.current || requestSeq <= mutationSeqRef.current) {
+        return;
+      }
+
       if (allVisitorsRef.current.length > 0) {
         const existingIds = new Set(allVisitorsRef.current.map(v => v._id || v.id));
         const newVisitors = finalData.filter(v => !(existingIds.has(v._id || v.id)));
@@ -228,8 +269,7 @@ export const VisitorProvider = ({ children }) => {
         });
       }
       
-      allVisitorsRef.current = finalData;
-      setVisitors(finalData);
+      applyVisitorsState(finalData);
     } catch (err) {
       console.error('API connection error:', err);
       // Fallback to local storage if API is down
@@ -237,24 +277,12 @@ export const VisitorProvider = ({ children }) => {
       if (saved) {
         try {
           const parsed = JSON.parse(saved);
-          setVisitors(Array.isArray(parsed) ? parsed : []);
+          applyVisitorsState(Array.isArray(parsed) ? parsed : []);
         } catch (e) {
-          setVisitors([]);
+          applyVisitorsState([]);
         }
       } else {
-        // Fallback dummy data if nothing exists
-        setVisitors([{
-          id: '1',
-          visitorName: 'John Doe',
-          mobileNumber: '1234567890',
-          email: 'john@example.com',
-          companyName: 'Acme Corp',
-          hostName: 'Jane Smith',
-          purpose: 'Meeting',
-          visitDate: new Date().toISOString().split('T')[0],
-          status: 'Pending',
-          branch: 'Head Office(KRISHNAGIRI)',
-        }]);
+        applyVisitorsState([]);
       }
     } finally {
       setLoading(false);
@@ -341,13 +369,21 @@ export const VisitorProvider = ({ children }) => {
 
   const updateVisitorStatus = async (id, newStatus, approvalData = {}) => {
     const visitor = allVisitorsRef.current.find(v => String(v._id || v.id) === String(id));
-    const targetId = visitor?._id || visitor?.id || id;
-    
-    // Check if this is a Pre-Booking and route to the correct API endpoint
-    if (visitor?.isPreBooking) {
-      const PREBOOKINGS_API_URL = `${import.meta.env.VITE_API_URL || (window.location.hostname === 'localhost' ? 'http://localhost:5000' : 'https://zone-monitor.onrender.com')}/api/prebookings`;
-      
-      try {
+    const targetId = String(visitor?._id || visitor?.id || id);
+
+    if (visitor?.isInvitation) {
+      addNotification('Approval Failed', 'Visitor has not completed pre-booking registration yet.', 'error');
+      return false;
+    }
+
+    if (inFlightStatusUpdatesRef.current.has(targetId)) {
+      return false;
+    }
+    inFlightStatusUpdatesRef.current.add(targetId);
+
+    try {
+      // Check if this is a Pre-Booking and route to the correct API endpoint
+      if (visitor?.isPreBooking) {
         let endpointUrl = '';
         if (newStatus === 'Approved') endpointUrl = `${PREBOOKINGS_API_URL}/${targetId}/approve`;
         else if (newStatus === 'Rejected') endpointUrl = `${PREBOOKINGS_API_URL}/${targetId}/reject`;
@@ -364,42 +400,49 @@ export const VisitorProvider = ({ children }) => {
           
           if (response.ok) {
             const updatedVisitor = await response.json();
-            // Re-normalize it before saving to state
             const rawData = updatedVisitor.data || updatedVisitor;
+            const resolvedStatus = rawData.status === 'APPROVED' ? 'Approved' : (rawData.status === 'REJECTED' ? 'Rejected' : newStatus);
             const normalized = {
+              ...(visitor || {}),
               ...rawData,
               id: rawData._id || targetId,
               isPreBooking: true,
-              status: newStatus,
-              approvalStatus: newStatus === 'Approved' ? 'APPROVED' : 'REJECTED',
-              visitorName: rawData.fullName || rawData.visitorName,
-              purpose: rawData.visitPurpose || rawData.purpose,
-              branch: rawData.branchLocation || rawData.branch,
-              hostName: rawData.hostEmployee || rawData.hostName,
+              status: resolvedStatus,
+              approvalStatus: rawData.status || (newStatus === 'Approved' ? 'APPROVED' : 'REJECTED'),
+              visitorName: rawData.fullName || rawData.visitorName || visitor?.visitorName,
+              purpose: rawData.visitPurpose || rawData.purpose || visitor?.purpose,
+              branch: rawData.branchLocation || rawData.branch || visitor?.branch,
+              hostName: rawData.hostEmployee || rawData.hostName || visitor?.hostName,
             };
-            setVisitors(prev => prev.map(v => String(v._id || v.id) === String(id) || String(v._id || v.id) === String(targetId) ? normalized : v));
+            mutationSeqRef.current = ++fetchSeqRef.current;
+            const visitCode = String(normalized.visitId || normalized.visitorId || '').trim().toUpperCase();
+            applyVisitorsState(prev => prev.map(v => {
+              const sameId = String(v._id || v.id) === String(id) || String(v._id || v.id) === targetId;
+              const sameVisitCode = visitCode && !v.isInvitation && String(v.visitId || v.visitorId || '').trim().toUpperCase() === visitCode;
+              return (sameId || sameVisitCode) ? normalized : v;
+            }));
             addNotification(`Pre-Booking ${newStatus}`, `Access ${newStatus === 'Approved' ? 'granted' : 'denied'} for ${normalized.visitorName}`, newStatus === 'Approved' ? 'success' : 'error');
+            fetchVisitors();
             return true;
           } else {
             const errData = await response.json().catch(() => ({}));
+            if (response.status === 400 || response.status === 404) {
+              // Resync stale state immediately when backend reports status mismatch or missing record
+              mutationSeqRef.current = ++fetchSeqRef.current;
+              await fetchVisitors();
+            }
             addNotification('Approval Failed', errData.message || `Failed to ${newStatus.toLowerCase()} booking`, 'error');
             return false;
           }
         }
-      } catch (err) {
-        console.error("Error updating pre-booking:", err);
-        addNotification('Error', 'Failed to connect to server', 'error');
-        return false;
       }
-    }
 
-    const updates = { 
-      status: newStatus,
-      remarks: approvalData.remarks,
-      approvedBy: approvalData.approvedBy
-    };
+      const updates = { 
+        status: newStatus,
+        remarks: approvalData.remarks,
+        approvedBy: approvalData.approvedBy
+      };
 
-    try {
       const response = await fetch(`${API_URL}/${targetId}`, {
         method: 'PATCH',
         headers: getHeaders(),
@@ -408,22 +451,35 @@ export const VisitorProvider = ({ children }) => {
       
       if (response.ok) {
         const updatedVisitor = await response.json();
-        setVisitors(prev => prev.map(v => String(v._id || v.id) === String(id) || String(v._id || v.id) === String(targetId) ? updatedVisitor : v));
+        mutationSeqRef.current = ++fetchSeqRef.current;
+        const visitCode = String(updatedVisitor.visitId || updatedVisitor.visitorId || '').trim().toUpperCase();
+        applyVisitorsState(prev => prev.map(v => {
+          const sameId = String(v._id || v.id) === String(id) || String(v._id || v.id) === targetId;
+          const sameVisitCode = visitCode && !v.isInvitation && String(v.visitId || v.visitorId || '').trim().toUpperCase() === visitCode;
+          return (sameId || sameVisitCode) ? updatedVisitor : v;
+        }));
         if (newStatus === 'Approved') {
           addNotification('Visitor Approved', `Access granted for visitor ID: ${id}`, 'success');
         } else if (newStatus === 'Rejected') {
           addNotification('Visitor Rejected', `Access denied for visitor ID: ${id}`, 'error');
         }
+        fetchVisitors();
         return true;
       } else {
         const errData = await response.json().catch(() => ({}));
+        if (response.status === 400 || response.status === 404) {
+          mutationSeqRef.current = ++fetchSeqRef.current;
+          await fetchVisitors();
+        }
         addNotification('Approval Failed', errData.message || 'Failed to update status', 'error');
         return false;
       }
     } catch (err) {
-      console.error(err);
+      console.error("Error updating visitor status:", err);
       addNotification('Error', 'Failed to connect to server', 'error');
       return false;
+    } finally {
+      inFlightStatusUpdatesRef.current.delete(targetId);
     }
   };
 
@@ -445,7 +501,7 @@ export const VisitorProvider = ({ children }) => {
       
       if (response.ok) {
         const updatedVisitor = await response.json();
-        setVisitors(prev => prev.map(v => String(v._id || v.id) === String(id) ? updatedVisitor : v));
+        applyVisitorsState(prev => prev.map(v => String(v._id || v.id) === String(id) ? updatedVisitor : v));
         addNotification('Visitor Updated', 'visitor details updated successfully', 'success');
         return true;
       } else {
@@ -468,13 +524,13 @@ export const VisitorProvider = ({ children }) => {
       
       if (response.ok) {
         const updatedVisitor = await response.json();
-        setVisitors(prev => prev.map(v => String(v._id || v.id) === String(id) ? updatedVisitor : v));
+        applyVisitorsState(prev => prev.map(v => String(v._id || v.id) === String(id) ? updatedVisitor : v));
       } else {
          throw new Error('API Update failed');
       }
     } catch (err) {
       console.error(err);
-      setVisitors(prev => prev.map(v => String(v._id || v.id) === String(id) ? { ...v, ...trackingData } : v));
+      applyVisitorsState(prev => prev.map(v => String(v._id || v.id) === String(id) ? { ...v, ...trackingData } : v));
     }
     
     if (trackingData.status === 'Inside') {
@@ -496,7 +552,7 @@ export const VisitorProvider = ({ children }) => {
       });
 
       if (res.ok) {
-        setVisitors(prev => prev.filter(v => String(v._id || v.id) !== String(id) && String(v.visitorId) !== String(id)));
+        applyVisitorsState(prev => prev.filter(v => String(v._id || v.id) !== String(id) && String(v.visitorId) !== String(id)));
         return true;
       }
       return false;
@@ -514,7 +570,7 @@ export const VisitorProvider = ({ children }) => {
   }, [allVisitors]);
 
   return (
-    <VisitorContext.Provider value={{ visitors, allVisitors, addVisitor, deleteVisitor, updateVisitorStatus, approveVisitor, rejectVisitor, updateVisitorTracking, updateVisitor, loading, networkIp }}>
+    <VisitorContext.Provider value={{ visitors, allVisitors, addVisitor, deleteVisitor, updateVisitorStatus, approveVisitor, rejectVisitor, updateVisitorTracking, updateVisitor, refreshVisitors: fetchVisitors, loading, networkIp }}>
       {children}
     </VisitorContext.Provider>
   );

@@ -1,11 +1,31 @@
+const jwt = require('jsonwebtoken');
 const Company = require('../models/Company');
 
 module.exports = async (req, res, next) => {
   try {
     let companyId = req.headers['x-company-id'];
-    const userId = req.headers['x-user-id'];
+    let userId = req.headers['x-user-id'];
     let userRole = req.headers['x-user-role'];
     let branchId = req.headers['x-branch-id'] || 'All Branches';
+
+    // Prefer verified JWT identity when Authorization Bearer token is present
+    const authHeader = req.headers.authorization || '';
+    if (authHeader.startsWith('Bearer ')) {
+      const bearerToken = authHeader.slice(7).trim();
+      if (bearerToken && bearerToken !== 'null' && bearerToken !== 'undefined') {
+        try {
+          const decoded = jwt.verify(bearerToken, process.env.JWT_SECRET || 'fallback_secret_key_123');
+          if (decoded?.userId) {
+            userId = decoded.userId;
+            if (!companyId && decoded.companyId) companyId = decoded.companyId;
+            if (!userRole && decoded.role) userRole = decoded.role;
+            req.jwtUser = decoded;
+          }
+        } catch (jwtErr) {
+          // Leave header fallback intact for legacy callers; strict routes check req.jwtUser
+        }
+      }
+    }
 
     // 1. Check for bootstrap administrator accounts (e.g., "bootstrap", "bootstrap-admin", etc.)
     const isBootstrap = userId && (

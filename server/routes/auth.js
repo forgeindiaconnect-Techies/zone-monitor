@@ -25,7 +25,8 @@ router.post('/login', loginLimiter, async (req, res) => {
     }
 
     // Find user in MongoDB
-    const user = await User.findOne({ email: email.toLowerCase() });
+    const normalizedEmail = typeof email === 'string' ? email.trim().toLowerCase() : '';
+    const user = await User.findOne({ email: normalizedEmail });
     
     if (!user) {
 
@@ -502,9 +503,23 @@ router.post('/change-password', async (req, res) => {
     const salt = await bcrypt.genSalt(10);
     const hashedPassword = await bcrypt.hash(newPassword, salt);
 
-    user.password = hashedPassword;
-    user.plainPassword = undefined;
-    await user.save();
+    const updateResult = await User.updateOne(
+      { _id: user._id },
+      {
+        $set: { password: hashedPassword },
+        $unset: { plainPassword: 1 }
+      }
+    );
+
+    if (!updateResult || updateResult.matchedCount !== 1) {
+      return res.status(500).json({ message: 'Failed to persist new password in database.' });
+    }
+
+    const updatedUser = await User.findById(user._id).select('password');
+    const isPersisted = updatedUser && await bcrypt.compare(newPassword, updatedUser.password);
+    if (!isPersisted) {
+      return res.status(500).json({ message: 'Password verification after update failed.' });
+    }
 
     await logAction(req, 'Password Changed', 'Authentication', {
       companyId: user.companyId,
@@ -524,8 +539,6 @@ router.post('/change-password', async (req, res) => {
     return res.status(500).json({ message: 'Server error while updating password.' });
   }
 });
-
-module.exports = router;
 
 // POST /refresh - Refresh Access Token
 router.post('/refresh', async (req, res) => {
@@ -583,3 +596,5 @@ router.post('/logout', async (req, res) => {
     res.status(500).json({ message: err.message });
   }
 });
+
+module.exports = router;

@@ -457,6 +457,7 @@ router.get('/', async (req, res) => {
       console.warn('Populate failed on visitors query, returning raw results:', popErr.message);
       visitors = await Visitor.find(query).sort({ createdAt: -1 });
     }
+    res.set('Cache-Control', 'no-store, no-cache, must-revalidate, private');
     res.json(visitors);
   } catch (err) {
     console.error('Error fetching visitors:', err);
@@ -1581,6 +1582,37 @@ router.patch('/:id', async (req, res) => {
   try {
     const query = buildVisitorQuery(req.params.id, req.companyId);
     const oldVisitor = await Visitor.findOne(query);
+    if (!oldVisitor) {
+      return res.status(404).json({ success: false, message: 'Visitor request not found.' });
+    }
+
+    const requestedStatus = String(req.body.status || '').trim();
+    const currentStatusUpper = String(oldVisitor.status || '').trim().toUpperCase();
+    const currentApprovalUpper = String(oldVisitor.approvalStatus || '').trim().toUpperCase();
+
+    if (requestedStatus === 'Approved' && (currentStatusUpper === 'APPROVED' || currentApprovalUpper === 'APPROVED')) {
+      return res.status(400).json({
+        success: false,
+        currentStatus: oldVisitor.status,
+        message: `Cannot approve a booking with status ${oldVisitor.status}.`
+      });
+    }
+
+    if (requestedStatus === 'Rejected' && (currentStatusUpper === 'REJECTED' || currentApprovalUpper === 'REJECTED')) {
+      return res.status(400).json({
+        success: false,
+        currentStatus: oldVisitor.status,
+        message: `Cannot reject a booking with status ${oldVisitor.status}.`
+      });
+    }
+
+    if (requestedStatus === 'Approved') {
+      req.body.approvalStatus = 'APPROVED';
+      req.body.approvedAt = new Date();
+    } else if (requestedStatus === 'Rejected') {
+      req.body.approvalStatus = 'REJECTED';
+      req.body.approvedAt = new Date();
+    }
     
     // Auto-set timestamps when status changes to Checked In or Checked Out
     if (req.body.status === 'Checked In' || req.body.status === 'Inside') {

@@ -6,43 +6,74 @@ import InvoiceModal from '../../components/subscription/InvoiceModal';
 const Subscription = () => {
   const { user } = useAuth();
   const [loading, setLoading] = useState(true);
+  const [historyLoading, setHistoryLoading] = useState(true);
+  const [historyError, setHistoryError] = useState('');
   const [companyDetails, setCompanyDetails] = useState(null);
   const [history, setHistory] = useState([]);
   const [selectedInvoice, setSelectedInvoice] = useState(null);
   const [requesting, setRequesting] = useState(false);
 
+  const getApiBase = () => {
+    const raw = import.meta.env.VITE_API_URL || (window.location.hostname === 'localhost' ? 'http://localhost:5000' : 'https://zone-monitor-jcym.onrender.com');
+    return raw.replace(/\/api\/?$/, '');
+  };
+
+  const getHeaders = () => {
+    const token = localStorage.getItem('token') || user?.token;
+    return {
+      ...(token ? { 'Authorization': `Bearer ${token}` } : {}),
+      ...(user?.companyId ? { 'X-Company-Id': user.companyId } : {}),
+      ...(user?.id || user?._id ? { 'X-User-Id': user.id || user._id } : {}),
+      ...(user?.role ? { 'X-User-Role': user.role } : {})
+    };
+  };
+
   useEffect(() => {
     fetchCompanyDetails();
-  }, []);
+  }, [user?.companyId, user?.subscription, user?.subscriptionExpiresAt]);
+
+  useEffect(() => {
+    const handleSubscriptionUpdated = () => {
+      fetchCompanyDetails();
+    };
+    window.addEventListener('subscription-updated', handleSubscriptionUpdated);
+    return () => window.removeEventListener('subscription-updated', handleSubscriptionUpdated);
+  }, [user?.companyId]);
 
   const fetchCompanyDetails = async () => {
+    const baseUrl = getApiBase();
+    const headers = getHeaders();
+    setHistoryLoading(true);
+    setHistoryError('');
+
     try {
-      const url = `${import.meta.env.VITE_API_URL || (window.location.hostname === 'localhost' ? 'http://localhost:5000' : 'https://zone-monitor.onrender.com')}/api/company/me`;
-      const response = await fetch(url, {
-        headers: {
-          'Authorization': `Bearer ${localStorage.getItem('token')}`,
-          'X-Company-Id': user?.companyId
-        }
-      });
-      if (response.ok) {
-        const data = await response.json();
+      const [compRes, histRes] = await Promise.all([
+        fetch(`${baseUrl}/api/company/me`, { headers, cache: 'no-store' }),
+        fetch(`${baseUrl}/api/payment/history`, { headers, cache: 'no-store' })
+      ]);
+
+      if (compRes.ok) {
+        const data = await compRes.json();
         setCompanyDetails(data);
-        
-        // Fetch history
-        const histRes = await fetch(`${import.meta.env.VITE_API_URL || (window.location.hostname === 'localhost' ? 'http://localhost:5000' : 'https://zone-monitor.onrender.com')}/api/payment/history`, {
-          headers: {
-            'Authorization': `Bearer ${localStorage.getItem('token')}`
-          }
-        });
-        if (histRes.ok) {
-          const histData = await histRes.json();
-          setHistory(histData);
-        }
+      }
+
+      if (histRes.ok) {
+        const histData = await histRes.json();
+        const safeHist = Array.isArray(histData) ? histData : (Array.isArray(histData?.data) ? histData.data : []);
+        const sortedHist = [...safeHist].sort(
+          (a, b) => new Date(b.paymentDate || b.createdAt || 0).getTime() - new Date(a.paymentDate || a.createdAt || 0).getTime()
+        );
+        setHistory(sortedHist);
+      } else {
+        const errData = await histRes.json().catch(() => ({}));
+        setHistoryError(errData.message || 'Unable to load subscription history.');
       }
     } catch (err) {
       console.error('Failed to fetch company details:', err);
+      setHistoryError('Network error while loading subscription history.');
     } finally {
       setLoading(false);
+      setHistoryLoading(false);
     }
   };
 
@@ -192,44 +223,80 @@ const Subscription = () => {
                 <th className="px-6 py-4">Plan</th>
                 <th className="px-6 py-4">Amount</th>
                 <th className="px-6 py-4">Status</th>
-                <th className="px-6 py-4 text-right">Invoice</th>
+                <th className="px-6 py-4 text-right">Invoice Details</th>
               </tr>
             </thead>
             <tbody className="divide-y divide-gray-100">
-              {history.map((record) => (
-                <tr key={record._id} className="hover:bg-slate-50/50 transition-colors">
-                  <td className="px-6 py-4 text-sm font-medium text-gray-900">
-                    {new Date(record.paymentDate).toLocaleDateString('en-US', { year: 'numeric', month: 'short', day: 'numeric' })}
-                  </td>
-                  <td className="px-6 py-4 text-sm font-bold text-[#1E1B6E]">
-                    {record.plan}
-                  </td>
-                  <td className="px-6 py-4 text-sm font-medium text-gray-700">
-                    ₹{record.total?.toLocaleString('en-IN') || record.amount?.toLocaleString('en-IN')}
-                  </td>
-                  <td className="px-6 py-4">
-                    <span className={`inline-flex items-center px-2.5 py-1 rounded-full text-xs font-bold ${
-                      record.status === 'Paid' ? 'bg-green-100 text-green-700' : 'bg-red-100 text-red-700'
-                    }`}>
-                      {record.status}
-                    </span>
-                  </td>
-                  <td className="px-6 py-4 text-right">
-                    <button 
-                      onClick={() => setSelectedInvoice(record)}
-                      className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-bold text-[#1E1B6E] hover:bg-indigo-50 rounded-lg transition-colors border border-indigo-100"
-                    >
-                      <FileText size={14} /> View
-                    </button>
+              {historyLoading ? (
+                <tr>
+                  <td colSpan="5" className="px-6 py-10 text-center text-gray-500 text-sm">
+                    <div className="inline-flex items-center gap-2">
+                      <div className="h-4 w-4 border-2 border-[#1E1B6E]/30 border-t-[#1E1B6E] rounded-full animate-spin" />
+                      <span>Loading subscription history...</span>
+                    </div>
                   </td>
                 </tr>
-              ))}
-              {history.length === 0 && (
+              ) : historyError ? (
+                <tr>
+                  <td colSpan="5" className="px-6 py-10 text-center text-red-600 text-sm font-medium">
+                    {historyError}
+                  </td>
+                </tr>
+              ) : history.length === 0 ? (
                 <tr>
                   <td colSpan="5" className="px-6 py-12 text-center text-gray-500 text-sm">
                     No billing history found.
                   </td>
                 </tr>
+              ) : (
+                history.map((record) => {
+                  const displayAmount = record.total ?? record.amount;
+                  const recordStatus = record.status || 'Active';
+                  const isPositive = ['Paid', 'Active', 'Approved'].includes(recordStatus);
+                  const isPending = recordStatus === 'Pending';
+
+                  return (
+                    <tr key={record._id} className="hover:bg-slate-50/50 transition-colors">
+                      <td className="px-6 py-4 text-sm font-medium text-gray-900 whitespace-nowrap">
+                        {record.paymentDate
+                          ? new Date(record.paymentDate).toLocaleDateString('en-US', { year: 'numeric', month: 'short', day: 'numeric' })
+                          : 'N/A'}
+                      </td>
+                      <td className="px-6 py-4">
+                        <span className="text-sm font-bold text-[#1E1B6E] block">{record.plan}</span>
+                        {record.recordType && (
+                          <span className="text-xs text-gray-500">{record.recordType}</span>
+                        )}
+                      </td>
+                      <td className="px-6 py-4 text-sm font-medium text-gray-700 whitespace-nowrap">
+                        {displayAmount !== null && displayAmount !== undefined
+                          ? `₹${Number(displayAmount).toLocaleString('en-IN')}`
+                          : 'Account Activation'}
+                      </td>
+                      <td className="px-6 py-4 whitespace-nowrap">
+                        <span className={`inline-flex items-center px-2.5 py-1 rounded-full text-xs font-bold ${
+                          isPositive
+                            ? 'bg-green-100 text-green-700'
+                            : isPending
+                              ? 'bg-amber-100 text-amber-700'
+                              : 'bg-red-100 text-red-700'
+                        }`}>
+                          {recordStatus}
+                        </span>
+                      </td>
+                      <td className="px-6 py-4 text-right whitespace-nowrap">
+                        <button 
+                          type="button"
+                          onClick={() => setSelectedInvoice(record)}
+                          className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-bold text-[#1E1B6E] hover:bg-indigo-50 rounded-lg transition-colors border border-indigo-100 cursor-pointer"
+                        >
+                          <FileText size={14} />
+                          <span>{record.invoiceNo || 'View'}</span>
+                        </button>
+                      </td>
+                    </tr>
+                  );
+                })
               )}
             </tbody>
           </table>

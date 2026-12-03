@@ -10,6 +10,7 @@ const SubscriptionModals = () => {
   const [selectedPlan, setSelectedPlan] = useState(null);
   const [isProcessing, setIsProcessing] = useState(false);
   const [transactionId, setTransactionId] = useState('');
+  const [paymentError, setPaymentError] = useState('');
 
   useEffect(() => {
     const handleLock = (e) => {
@@ -41,6 +42,7 @@ const SubscriptionModals = () => {
 
   const handlePlanSelect = (plan) => {
     setSelectedPlan(plan);
+    setPaymentError('');
     setMode('payment');
   };
 
@@ -57,23 +59,30 @@ const SubscriptionModals = () => {
   const handlePaymentSubmit = async (e) => {
     e.preventDefault();
     setIsProcessing(true);
+    setPaymentError('');
     
     const res = await loadRazorpay();
     if (!res) {
-      alert('Razorpay SDK failed to load. Are you online?');
+      setPaymentError('Razorpay SDK failed to load. Please check your internet connection and try again.');
       setIsProcessing(false);
       return;
     }
 
     try {
-      const baseUrl = import.meta.env.VITE_API_URL || (window.location.hostname === 'localhost' ? 'http://localhost:5000' : 'https://zone-monitor.onrender.com');
+      const rawBase = import.meta.env.VITE_API_URL || (window.location.hostname === 'localhost' ? 'http://localhost:5000' : 'https://zone-monitor.onrender.com');
+      const baseUrl = rawBase.replace(/\/api\/?$/, '');
+      const token = localStorage.getItem('token') || user?.token;
+      const paymentHeaders = {
+        'Content-Type': 'application/json',
+        ...(token ? { 'Authorization': `Bearer ${token}` } : {}),
+        ...(user?.id || user?._id ? { 'X-User-Id': user.id || user._id } : {}),
+        ...(user?.companyId ? { 'X-Company-Id': user.companyId } : {}),
+        ...(user?.role ? { 'X-User-Role': user.role } : {})
+      };
       
       const orderRes = await fetch(`${baseUrl}/api/payment/create-order`, {
         method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-          'Authorization': `Bearer ${localStorage.getItem('token')}`
-        },
+        headers: paymentHeaders,
         body: JSON.stringify({
           amount: selectedPlan.price + Math.round(selectedPlan.price * 0.18),
           plan: selectedPlan.name,
@@ -81,16 +90,16 @@ const SubscriptionModals = () => {
         })
       });
       
-      const orderData = await orderRes.json();
+      const orderData = await orderRes.json().catch(() => ({}));
       
       if (!orderRes.ok) {
-        alert(orderData.message || 'Error creating order');
+        setPaymentError(orderData.message || 'Error creating payment order');
         setIsProcessing(false);
         return;
       }
 
       if (orderData.keyId === 'rzp_test_fallback_id') {
-        alert('Payment Configuration Missing: Please add RAZORPAY_KEY_ID and RAZORPAY_KEY_SECRET to your backend .env file to enable checkout.');
+        setPaymentError('Payment Configuration Missing: Please add RAZORPAY_KEY_ID and RAZORPAY_KEY_SECRET to your backend .env file to enable checkout.');
         setIsProcessing(false);
         return;
       }
@@ -106,10 +115,7 @@ const SubscriptionModals = () => {
           try {
             const verifyRes = await fetch(`${baseUrl}/api/payment/verify`, {
               method: 'POST',
-              headers: {
-                'Content-Type': 'application/json',
-                'Authorization': `Bearer ${localStorage.getItem('token')}`
-              },
+              headers: paymentHeaders,
               body: JSON.stringify({
                 razorpay_payment_id: response.razorpay_payment_id,
                 razorpay_order_id: response.razorpay_order_id,
@@ -117,7 +123,7 @@ const SubscriptionModals = () => {
               })
             });
             
-            const verifyData = await verifyRes.json();
+            const verifyData = await verifyRes.json().catch(() => ({}));
             
             if (verifyRes.ok) {
               setTransactionId(response.razorpay_payment_id);
@@ -128,14 +134,15 @@ const SubscriptionModals = () => {
                 subscription: selectedPlan.name,
                 subscriptionExpiresAt: verifyData.subscriptionExpiresAt
               });
+              window.dispatchEvent(new CustomEvent('subscription-updated'));
               
               setMode('success');
             } else {
-              alert(verifyData.message || 'Payment verification failed');
+              setPaymentError(verifyData.message || 'Payment verification failed');
             }
           } catch (err) {
             console.error(err);
-            alert('Verification Error');
+            setPaymentError('Verification Error while confirming payment.');
           }
         },
         prefill: {
@@ -150,13 +157,13 @@ const SubscriptionModals = () => {
 
       const paymentObject = new window.Razorpay(options);
       paymentObject.on('payment.failed', function (response) {
-        alert('Payment Failed: ' + response.error.description);
+        setPaymentError('Payment Failed: ' + (response.error?.description || 'Transaction declined'));
       });
       paymentObject.open();
 
     } catch (err) {
       console.error(err);
-      alert(err.message || 'Network error while processing payment.');
+      setPaymentError(err.message || 'Network error while processing payment.');
     } finally {
       setIsProcessing(false);
     }
@@ -380,6 +387,11 @@ const SubscriptionModals = () => {
           </div>
           
           <h3 className="font-bold text-gray-900 mb-4">Choose Payment Method</h3>
+          {paymentError && (
+            <div role="alert" className="mb-4 p-3.5 rounded-xl border border-red-200 bg-red-50 text-red-700 text-sm font-medium">
+              {paymentError}
+            </div>
+          )}
           <form onSubmit={handlePaymentSubmit}>
             <div className="space-y-3 mb-8">
               {['UPI', 'Credit Card', 'Debit Card', 'Net Banking'].map((method) => (

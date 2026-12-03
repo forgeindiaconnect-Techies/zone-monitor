@@ -4,12 +4,19 @@ import { X, Download, FileText } from 'lucide-react';
 const InvoiceModal = ({ invoice, onClose }) => {
   if (!invoice) return null;
 
+  const hasBilledAmount = invoice.total != null || invoice.amount != null;
+  const displaySubtotal = invoice.amount != null ? `₹${Number(invoice.amount).toLocaleString('en-IN')}` : 'Provisioned';
+  const displayGst = invoice.gst != null ? `₹${Number(invoice.gst).toLocaleString('en-IN')}` : '—';
+  const displayTotal = hasBilledAmount ? `₹${Number(invoice.total ?? invoice.amount ?? 0).toLocaleString('en-IN')}` : 'Account Activation';
+  const displayInvoiceNo = invoice.invoiceNo || (invoice.recordType === 'Subscription Activation' ? 'ACTIVATION-RECORD' : 'PLAN-RECORD');
+  const displayDuration = invoice.durationDays ? `${invoice.durationDays} Days` : '—';
+
   const handleDownload = () => {
     const printWindow = window.open('', '_blank');
     printWindow.document.write(`
       <html>
         <head>
-          <title>Invoice - ${invoice.invoiceNo || 'Pending'}</title>
+          <title>Invoice - ${displayInvoiceNo}</title>
           <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700;800&display=swap" rel="stylesheet">
           <style>
             body { font-family: 'Inter', sans-serif; padding: 0; margin: 0; color: #1f2937; background: #fff; -webkit-print-color-adjust: exact; print-color-adjust: exact; }
@@ -58,7 +65,7 @@ const InvoiceModal = ({ invoice, onClose }) => {
             <div class="header-banner">
               <div>
                 <h1>INVOICE</h1>
-                <div class="invoice-no">#${invoice.invoiceNo || 'INV-PENDING'}</div>
+                <div class="invoice-no">#${displayInvoiceNo}</div>
               </div>
               <div class="company-info">
                 <h2>FIC VMS</h2>
@@ -71,7 +78,7 @@ const InvoiceModal = ({ invoice, onClose }) => {
                 <span class="meta-label">Billed To</span>
                 <div class="meta-value">${invoice.companyName}</div>
                 <div class="meta-sub">Plan: ${invoice.plan}</div>
-                <div class="meta-sub">Duration: ${invoice.durationDays} Days</div>
+                <div class="meta-sub">Duration: ${displayDuration}</div>
               </div>
               <div class="meta-box text-right">
                 <span class="meta-label">Payment Details</span>
@@ -91,11 +98,11 @@ const InvoiceModal = ({ invoice, onClose }) => {
               <tbody>
                 <tr>
                   <td style="font-weight: 600; color: #0f172a;">${invoice.plan} Plan Subscription</td>
-                  <td class="text-right font-bold" style="color: #0f172a;">₹${invoice.amount?.toLocaleString('en-IN') || 0}</td>
+                  <td class="text-right font-bold" style="color: #0f172a;">${displaySubtotal}</td>
                 </tr>
                 <tr>
                   <td style="color: #64748b;">GST (18%)</td>
-                  <td class="text-right" style="color: #64748b;">₹${invoice.gst?.toLocaleString('en-IN') || 0}</td>
+                  <td class="text-right" style="color: #64748b;">${displayGst}</td>
                 </tr>
               </tbody>
             </table>
@@ -104,15 +111,15 @@ const InvoiceModal = ({ invoice, onClose }) => {
               <div class="total-box">
                 <div class="total-row">
                   <span>Subtotal</span>
-                  <span>₹${invoice.amount?.toLocaleString('en-IN') || 0}</span>
+                  <span>${displaySubtotal}</span>
                 </div>
                 <div class="total-row">
                   <span>Tax (18%)</span>
-                  <span>₹${invoice.gst?.toLocaleString('en-IN') || 0}</span>
+                  <span>${displayGst}</span>
                 </div>
                 <div class="total-row final">
                   <span>Total</span>
-                  <span>₹${invoice.total?.toLocaleString('en-IN') || (invoice.amount || 0)}</span>
+                  <span>${displayTotal}</span>
                 </div>
               </div>
             </div>
@@ -144,8 +151,8 @@ const InvoiceModal = ({ invoice, onClose }) => {
               <FileText size={24} />
             </div>
             <div>
-              <h2 className="text-xl font-bold text-gray-900">Invoice</h2>
-              <p className="text-xs text-gray-500 font-medium mt-0.5">{invoice.invoiceNo || 'INV-PENDING'}</p>
+              <h2 className="text-xl font-bold text-gray-900">{invoice.recordType || 'Invoice'}</h2>
+              <p className="text-xs text-gray-500 font-medium mt-0.5">{displayInvoiceNo}</p>
             </div>
           </div>
           <button 
@@ -162,7 +169,12 @@ const InvoiceModal = ({ invoice, onClose }) => {
               <p className="text-xs font-bold text-gray-400 uppercase tracking-wider mb-1">Billed To</p>
               <h3 className="font-bold text-gray-900 text-lg">{invoice.companyName}</h3>
               <p className="text-sm text-gray-500">Plan: {invoice.plan}</p>
-              <p className="text-sm text-gray-500">Duration: {invoice.durationDays} Days</p>
+              <p className="text-sm text-gray-500">Duration: {displayDuration}</p>
+              {invoice.expiryDate && (
+                <p className="text-sm text-gray-500">
+                  Valid Until: {new Date(invoice.expiryDate).toLocaleDateString('en-US', { year: 'numeric', month: 'short', day: 'numeric' })}
+                </p>
+              )}
             </div>
             <div className="text-right">
               <p className="text-xs font-bold text-gray-400 uppercase tracking-wider mb-1">Payment Date</p>
@@ -187,10 +199,10 @@ const InvoiceModal = ({ invoice, onClose }) => {
             <tbody className="divide-y divide-gray-100">
               <tr>
                 <td className="py-4 text-sm text-gray-900 font-medium">
-                  {invoice.plan} Plan Subscription ({invoice.durationDays} Days)
+                  {invoice.plan} Plan Subscription ({displayDuration})
                 </td>
                 <td className="py-4 text-sm text-gray-900 font-medium text-right">
-                  ₹{invoice.amount?.toLocaleString('en-IN') || 0}
+                  {displaySubtotal}
                 </td>
               </tr>
               <tr>
@@ -198,7 +210,7 @@ const InvoiceModal = ({ invoice, onClose }) => {
                   GST (18%)
                 </td>
                 <td className="py-4 text-sm text-gray-500 text-right">
-                  ₹{invoice.gst?.toLocaleString('en-IN') || 0}
+                  {displayGst}
                 </td>
               </tr>
             </tbody>
@@ -206,7 +218,7 @@ const InvoiceModal = ({ invoice, onClose }) => {
               <tr className="border-t-2 border-gray-900">
                 <th className="py-4 text-lg font-bold text-gray-900">Total</th>
                 <th className="py-4 text-lg font-bold text-[#1E1B6E] text-right">
-                  ₹{invoice.total?.toLocaleString('en-IN') || (invoice.amount || 0)}
+                  {displayTotal}
                 </th>
               </tr>
             </tfoot>

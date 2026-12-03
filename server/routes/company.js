@@ -1,8 +1,140 @@
 const express = require('express');
+const path = require('path');
 const router = express.Router();
+const jwt = require('jsonwebtoken');
+const mongoose = require('mongoose');
+const multer = require('multer');
+const { v4: uuidv4 } = require('uuid');
+const cloudinary = require('../config/cloudinary');
 const Company = require('../models/Company');
 const authMiddleware = require('../middleware/authMiddleware');
+const logAction = require('../utils/auditLogger');
 const { sendEmail, EmailTemplates } = require('../utils/emailService');
+const { getCompanySubscriptionHistory } = require('../services/subscriptionHistoryService');
+
+const MAX_LOGO_SIZE_BYTES = 5 * 1024 * 1024; // 5 MB
+
+const logoUpload = multer({
+  storage: multer.memoryStorage(),
+  limits: { fileSize: MAX_LOGO_SIZE_BYTES }
+});
+
+const authorizeBrandingAdmin = async (req, res) => {
+  const authHeader = req.headers.authorization || '';
+  const token = authHeader.startsWith('Bearer ') ? authHeader.slice(7).trim() : '';
+
+  if (!token || token === 'null' || token === 'undefined') {
+    res.status(401).json({ message: 'Authentication required. Please log in again.' });
+    return null;
+  }
+
+  let decoded;
+  try {
+    decoded = jwt.verify(token, process.env.JWT_SECRET || 'fallback_secret_key_123');
+  } catch (err) {
+    res.status(401).json({ message: 'Session expired. Please log in again.' });
+    return null;
+  }
+
+  if (!decoded?.userId || !mongoose.isValidObjectId(decoded.userId)) {
+    res.status(401).json({ message: 'Invalid authentication token.' });
+    return null;
+  }
+
+  const User = require('../models/User');
+  const authenticatedUser = await User.findById(decoded.userId);
+  if (!authenticatedUser) {
+    res.status(404).json({ message: 'Authenticated user not found.' });
+    return null;
+  }
+
+  if (authenticatedUser.isActive === false || authenticatedUser.status === 'Inactive' || authenticatedUser.status === 'Blocked') {
+    res.status(403).json({ message: 'Your account is not active.' });
+    return null;
+  }
+
+  const normalizedRole = String(authenticatedUser.role || '')
+    .trim()
+    .toLowerCase()
+    .replace(/[\s_-]+/g, ' ');
+
+  if (normalizedRole !== 'super admin') {
+    res.status(403).json({ message: 'Forbidden: Only Super Admin can update branding.' });
+    return null;
+  }
+
+  const companyCode = String(authenticatedUser.companyId || req.companyId || '').toUpperCase();
+  const company = await Company.findOne({ code: companyCode });
+  if (!company) {
+    res.status(404).json({ message: 'Company not found.' });
+    return null;
+  }
+
+  if (!['Standard', 'Enterprise'].includes(company.subscription)) {
+    res.status(403).json({ message: 'Custom branding requires Standard or Enterprise plan.' });
+    return null;
+  }
+
+  return { authenticatedUser, company };
+};
+
+const detectValidLogoType = (buffer, mimetype = '', originalname = '') => {
+  if (!Buffer.isBuffer(buffer) || buffer.length < 4) {
+    return null;
+  }
+
+  // PNG magic bytes: 89 50 4E 47 0D 0A 1A 0A
+  if (
+    buffer.length >= 8 &&
+    buffer[0] === 0x89 &&
+    buffer[1] === 0x50 &&
+    buffer[2] === 0x4e &&
+    buffer[3] === 0x47 &&
+    buffer[4] === 0x0d &&
+    buffer[5] === 0x0a &&
+    buffer[6] === 0x1a &&
+    buffer[7] === 0x0a
+  ) {
+    return { format: 'png', isSvg: false, unsafe: false };
+  }
+
+  // JPEG / JPG magic bytes: FF D8 FF
+  if (buffer[0] === 0xff && buffer[1] === 0xd8 && buffer[2] === 0xff) {
+    return { format: 'jpg', isSvg: false, unsafe: false };
+  }
+
+  // SVG validation via content inspection + XSS checks
+  const ext = path.extname(originalname || '').toLowerCase();
+  const lowerMime = String(mimetype || '').toLowerCase();
+  if (ext === '.svg' || lowerMime === 'image/svg+xml') {
+    if (buffer.includes(0x00)) {
+      return null;
+    }
+    const text = buffer.toString('utf8').trim();
+    const hasSvgRoot = /^(?:<\?xml[^>]*\?>\s*)?(?:<!DOCTYPE[^>]*>\s*)?(?:<!--[\s\S]*?-->\s*)*<svg\b[\s\S]*<\/svg>\s*$/i.test(text);
+    if (!hasSvgRoot) {
+      return null;
+    }
+
+    const dangerousSvgPattern = /<\s*(script|foreignObject|iframe|object|embed|applet)\b|on[a-z]+\s*=|javascript\s*:|vbscript\s*:|data\s*:\s*text\/html/i;
+    if (dangerousSvgPattern.test(text)) {
+      return { format: 'svg', isSvg: true, unsafe: true };
+    }
+
+    return { format: 'svg', isSvg: true, unsafe: false };
+  }
+
+  return null;
+};
+
+const uploadBufferToCloudinary = (buffer, options) =>
+  new Promise((resolve, reject) => {
+    const stream = cloudinary.uploader.upload_stream(options, (error, result) => {
+      if (error) return reject(error);
+      return resolve(result);
+    });
+    stream.end(buffer);
+  });
 
 router.use(authMiddleware);
 
@@ -121,8 +253,35 @@ router.post('/mock-payment', async (req, res) => {
     const newExpiry = new Date();
     newExpiry.setDate(newExpiry.getDate() + parseInt(durationDays, 10));
     company.subscriptionExpiresAt = newExpiry;
+    if (!Array.isArray(company.upgradeHistory)) {
+      company.upgradeHistory = [];
+    }
+    company.upgradeHistory.push({
+      plan: requestedPlan,
+      startDate: new Date(),
+      endDate: newExpiry,
+      updatedBy: req.userId || req.userRole || 'System'
+    });
 
     await company.save();
+
+    const numericTotal = Number(amount) || 0;
+    const baseAmt = Math.round(numericTotal / 1.18);
+    const gstAmt = Math.max(0, numericTotal - baseAmt);
+    const Payment = require('../models/Payment');
+    await Payment.create({
+      invoiceNo: `INV-${new Date().getFullYear()}-${Math.floor(1000 + Math.random() * 9000)}`,
+      companyId: company.code,
+      companyName: company.name,
+      plan: requestedPlan,
+      amount: baseAmt,
+      gst: gstAmt,
+      total: numericTotal,
+      expiryDate: newExpiry,
+      durationDays: parseInt(durationDays, 10),
+      processedBy: req.userId || req.userRole || 'System',
+      status: 'Paid'
+    });
 
     // Send a notification to the SaaS Super Admin (SYSTEM)
     const newNotif = await Notification.create({
@@ -209,46 +368,152 @@ router.get('/usage', async (req, res) => {
 // PATCH /api/company/branding - Update tenant branding
 router.patch('/branding', async (req, res) => {
   try {
-    const { logoUrl, primaryColor } = req.body;
+    const authResult = await authorizeBrandingAdmin(req, res);
+    if (!authResult) return;
 
-    // Only the Super Admin of the company can change branding
-    if (req.userRole !== 'Super Admin') {
-      return res.status(403).json({ message: 'Forbidden: Only Super Admin can update branding' });
+    const { authenticatedUser, company } = authResult;
+    const { logoUrl, primaryColor } = req.body || {};
+
+    if (primaryColor !== undefined && typeof primaryColor === 'string' && primaryColor.trim() && !/^#[0-9a-fA-F]{6}$/.test(primaryColor.trim())) {
+      return res.status(400).json({ message: 'Primary Brand Color must be a valid 6-digit hex color.' });
     }
 
-    const Company = require('../models/Company');
-    const company = await Company.findOne({ code: req.companyId });
-
-    if (!company) {
-      return res.status(404).json({ message: 'Company not found' });
+    if (!company.branding) {
+      company.branding = { logoUrl: '', primaryColor: '#1E1B6E' };
     }
 
-    // Check if the plan allows custom branding
-    if (!['Standard', 'Enterprise'].includes(company.subscription)) {
-      return res.status(403).json({ message: 'Custom branding requires Standard or Enterprise plan.' });
+    if (logoUrl !== undefined) {
+      company.branding.logoUrl = typeof logoUrl === 'string' ? logoUrl.trim() : '';
     }
-
-    if (logoUrl !== undefined) company.branding.logoUrl = logoUrl;
-    if (primaryColor !== undefined) company.branding.primaryColor = primaryColor;
+    if (primaryColor !== undefined && typeof primaryColor === 'string' && primaryColor.trim()) {
+      company.branding.primaryColor = primaryColor.trim();
+    }
 
     await company.save();
 
     await logAction(req, 'Update Branding', 'Configuration', {
-      primaryColor: company.branding.primaryColor
+      companyId: company.code,
+      companyName: company.name,
+      userId: authenticatedUser._id,
+      userName: authenticatedUser.name,
+      role: authenticatedUser.role,
+      primaryColor: company.branding.primaryColor,
+      description: `Updated branding primaryColor=${company.branding.primaryColor}`
     });
 
-    res.json(company.branding);
+    return res.json({
+      logoUrl: company.branding.logoUrl || '',
+      primaryColor: company.branding.primaryColor || '#1E1B6E'
+    });
   } catch (err) {
-    res.status(500).json({ message: err.message });
+    console.error('Update branding error:', err);
+    return res.status(500).json({ message: err.message || 'Server error while updating branding.' });
   }
 });
 
-// GET /api/company/subscription-history - Fetch payment history for the company
+// POST /api/company/branding/logo - Upload & save company logo image
+router.post('/branding/logo', async (req, res) => {
+  try {
+    const authResult = await authorizeBrandingAdmin(req, res);
+    if (!authResult) return;
+
+    const { authenticatedUser, company } = authResult;
+
+    logoUpload.single('logo')(req, res, async (uploadErr) => {
+      try {
+        if (uploadErr) {
+          if (uploadErr instanceof multer.MulterError && uploadErr.code === 'LIMIT_FILE_SIZE') {
+            return res.status(400).json({ message: 'File size must not exceed 5 MB.' });
+          }
+          return res.status(400).json({ message: uploadErr.message || 'Failed to process uploaded logo.' });
+        }
+
+        if (!req.file || !req.file.buffer) {
+          return res.status(400).json({ message: 'Please select a logo file to upload.' });
+        }
+
+        if (req.file.size > MAX_LOGO_SIZE_BYTES) {
+          return res.status(400).json({ message: 'File size must not exceed 5 MB.' });
+        }
+
+        const detected = detectValidLogoType(req.file.buffer, req.file.mimetype, req.file.originalname);
+        if (!detected) {
+          return res.status(400).json({ message: 'Unsupported file format. Please upload PNG, JPG, JPEG, or SVG.' });
+        }
+
+        if (detected.unsafe) {
+          return res.status(400).json({ message: 'Unsafe SVG content detected. Scripts and event handlers are not allowed.' });
+        }
+
+        if (!process.env.CLOUDINARY_CLOUD_NAME || !process.env.CLOUDINARY_API_KEY || !process.env.CLOUDINARY_API_SECRET) {
+          return res.status(500).json({ message: 'Image storage service is not configured.' });
+        }
+
+        const { primaryColor } = req.body || {};
+        if (primaryColor !== undefined && typeof primaryColor === 'string' && primaryColor.trim() && !/^#[0-9a-fA-F]{6}$/.test(primaryColor.trim())) {
+          return res.status(400).json({ message: 'Primary Brand Color must be a valid 6-digit hex color.' });
+        }
+
+        const uploadOptions = {
+          folder: `fic-vms/${company.code}/branding`,
+          public_id: `logo_${uuidv4()}`,
+          resource_type: 'image',
+          ...(detected.isSvg
+            ? { format: 'svg' }
+            : { transformation: [{ width: 800, height: 800, crop: 'limit', quality: 'auto' }] })
+        };
+
+        const uploadResult = await uploadBufferToCloudinary(req.file.buffer, uploadOptions);
+        if (!uploadResult?.secure_url) {
+          return res.status(500).json({ message: 'Failed to store logo in image hosting service.' });
+        }
+
+        if (!company.branding) {
+          company.branding = { logoUrl: '', primaryColor: '#1E1B6E' };
+        }
+        company.branding.logoUrl = uploadResult.secure_url;
+        if (primaryColor !== undefined && typeof primaryColor === 'string' && primaryColor.trim()) {
+          company.branding.primaryColor = primaryColor.trim();
+        }
+
+        await company.save();
+
+        await logAction(req, 'Upload Company Logo', 'Configuration', {
+          companyId: company.code,
+          companyName: company.name,
+          userId: authenticatedUser._id,
+          userName: authenticatedUser.name,
+          role: authenticatedUser.role,
+          logoUrl: company.branding.logoUrl,
+          primaryColor: company.branding.primaryColor,
+          description: `Uploaded new company logo (${detected.format.toUpperCase()})`
+        });
+
+        return res.json({
+          success: true,
+          logoUrl: company.branding.logoUrl,
+          primaryColor: company.branding.primaryColor || '#1E1B6E'
+        });
+      } catch (innerErr) {
+        console.error('Upload branding logo error:', innerErr);
+        return res.status(500).json({ message: innerErr.message || 'Server error while uploading company logo.' });
+      }
+    });
+  } catch (err) {
+    console.error('Branding logo route error:', err);
+    return res.status(500).json({ message: err.message || 'Server error while uploading company logo.' });
+  }
+});
+
+// GET /api/company/subscription-history - Fetch payment & activation history for the company
 router.get('/subscription-history', async (req, res) => {
   try {
-    const Payment = require('../models/Payment');
-    const payments = await Payment.find({ companyId: req.companyId }).sort({ paymentDate: -1 });
-    res.json(payments);
+    const records = await getCompanySubscriptionHistory({
+      companyId: req.companyId,
+      userRole: req.userRole
+    });
+    res.set('Cache-Control', 'no-store, no-cache, must-revalidate, private');
+    res.json(records);
   } catch (err) {
     res.status(500).json({ message: err.message });
   }
