@@ -101,7 +101,7 @@ export default function HomeScreen() {
   // ==========================================
   // 👇 PASTE YOUR LIVE VERCEL/RENDER URL HERE 👇
   // ==========================================
-  const TARGET_URL = 'http://192.168.1.27:5173';
+  const TARGET_URL = process.env.EXPO_PUBLIC_WEB_URL || 'http://192.168.1.27:5173';
   
   const INJECTED_JS = `
     if ('${expoPushToken}') {
@@ -125,8 +125,8 @@ export default function HomeScreen() {
         cacheEnabled={false}
         cacheMode="LOAD_NO_CACHE"
         injectedJavaScript={INJECTED_JS}
-        onError={(e) => console.log('WEBVIEW ERROR:', e.nativeEvent)}
-        onHttpError={(e) => console.log('HTTP ERROR:', e.nativeEvent)}
+        onError={(e: { nativeEvent?: unknown }) => console.log('WEBVIEW ERROR:', e.nativeEvent)}
+        onHttpError={(e: { nativeEvent?: unknown }) => console.log('HTTP ERROR:', e.nativeEvent)}
         onLoadEnd={() => {
            if (expoPushToken && webviewRef.current) {
              webviewRef.current.injectJavaScript(INJECTED_JS);

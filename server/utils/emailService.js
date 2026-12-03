@@ -118,7 +118,7 @@ const trySendViaSmtpPort = async ({ to, subject, htmlBody, textBody, config, por
   });
 
   const info = await transporter.sendMail({
-    from: `"${config.senderName}" <${config.smtpUser}>`,
+    from: `"${config.senderName}" <${config.senderEmail || config.smtpUser}>`,
     to,
     replyTo: `"${config.senderName}" <${config.senderEmail}>`,
     subject,
